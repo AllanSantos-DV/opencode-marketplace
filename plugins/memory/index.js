@@ -13509,10 +13509,10 @@ function createEndpointCache(opts) {
     cachedAt = -Infinity;
   }
   async function call(fn) {
-    const endpoint = await get();
-    if (!endpoint) throw new Error("no daemon available");
+    const endpoint2 = await get();
+    if (!endpoint2) throw new Error("no daemon available");
     try {
-      return await fn(endpoint);
+      return await fn(endpoint2);
     } catch (e) {
       const kind = isConnectionError(e);
       if (!kind) throw e;
@@ -14123,6 +14123,18 @@ function scoped(root, expectedProjectId) {
   if (expectedProjectId) body.expected_project_id = expectedProjectId;
   return body;
 }
+function nodeRef(ref) {
+  if (ref.id && (ref.file || ref.line !== void 0)) throw new Error("give an id or file and line, not both");
+  if (ref.id) return { id: ref.id };
+  if (ref.file && ref.line !== void 0) return { file: ref.file, line: ref.line };
+  throw new Error("node needs an id or file and line");
+}
+function endpoint(name, ref) {
+  if (ref.id && (ref.file || ref.line !== void 0)) throw new Error(`${name}: give an id or file and line, not both`);
+  if (ref.id) return { [name]: ref.id };
+  if (ref.file && ref.line !== void 0) return { [`${name}_file`]: ref.file, [`${name}_line`]: ref.line };
+  throw new Error(`${name} needs an id or file and line`);
+}
 var GraphClient = class {
   #baseUrl;
   #timeoutMs;
@@ -14210,7 +14222,36 @@ var GraphClient = class {
   /** `limit` is accepted for compatibility; the contract's traversals take `hops`, not a limit. */
   async callers(root, opts) {
     if (!opts.id) throw new Error("id is required");
-    return await this.#postGraph("/callers", { ...scoped(root, opts.expectedProjectId), id: opts.id }, opts.signal);
+    const body = { ...scoped(root, opts.expectedProjectId), id: opts.id };
+    if (opts.hops !== void 0) body.hops = opts.hops;
+    return await this.#postGraph("/callers", body, opts.signal);
+  }
+  /** What a node calls, addressed by id or by file and line. */
+  async callees(root, opts) {
+    const body = { ...scoped(root, opts.expectedProjectId), ...nodeRef(opts) };
+    if (opts.hops !== void 0) body.hops = opts.hops;
+    return await this.#postGraph("/callees", body, opts.signal);
+  }
+  /** What depends on a file (or on the symbol at `line`), `hops` levels deep. */
+  async impact(root, opts) {
+    if (!opts.file) throw new Error("file is required");
+    const body = { ...scoped(root, opts.expectedProjectId), file: opts.file };
+    if (opts.line !== void 0) body.line = opts.line;
+    if (opts.hops !== void 0) body.hops = opts.hops;
+    return await this.#postGraph("/impact", body, opts.signal);
+  }
+  /** Shortest path between two nodes, each addressed by id or by file and line. */
+  async path(root, opts) {
+    const body = { ...scoped(root, opts.expectedProjectId), ...endpoint("from", opts.from), ...endpoint("to", opts.to) };
+    if (opts.hops !== void 0) body.hops = opts.hops;
+    return await this.#postGraph("/path", body, opts.signal);
+  }
+  /** What a unified diff changes and what depends on it; the diff text is sent, not a git ref. */
+  async diffImpact(root, opts) {
+    if (!opts.diff.trim()) throw new Error("diff is required");
+    const body = { ...scoped(root, opts.expectedProjectId), diff: opts.diff };
+    if (opts.hops !== void 0) body.hops = opts.hops;
+    return await this.#postGraph("/diff-impact", body, opts.signal);
   }
   async references(root, opts) {
     if (!opts.id) throw new Error("id is required");
@@ -14324,7 +14365,8 @@ function fmtNode(n) {
   const pr = typeof n.pagerank === "number" ? n.pagerank.toFixed(3) : "N/A";
   const base = `[${n.type}] ${n.name} (${n.file}:${n.startLine}-${n.endLine}, pagerank=${pr})${sig}`;
   const doc = typeof n.doc === "string" ? n.doc.trim().replace(/\s+/g, " ") : "";
-  return doc ? `${base} | doc: ${truncate(doc, 200)}` : base;
+  const shown = doc ? `${base} | doc: ${truncate(doc, 200)}` : base;
+  return typeof n.depth === "number" ? `${shown} | depth=${n.depth}` : shown;
 }
 function explainError(e) {
   if (e instanceof GraphError) {
@@ -15240,6 +15282,10 @@ var READ_ONLY_TOOLS = /* @__PURE__ */ new Set([
   "graph_symbols",
   "graph_search",
   "graph_callers",
+  "graph_callees",
+  "graph_impact",
+  "graph_diff_impact",
+  "graph_path",
   "graph_references",
   "graph_analyze"
 ]);
@@ -17243,8 +17289,11 @@ When server-side ingestion is off but client-side ingestion is on, the capabilit
 `;
 
 // src/index.ts
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
 import { join as join10 } from "node:path";
 import { homedir as homedir5 } from "node:os";
+var execFileAsync = promisify(execFile);
 var PORT_DIR = join10(homedir5(), ".opencode-memory");
 var PLUGIN_ID = "opencode-memory";
 var recallCache = /* @__PURE__ */ new Map();
@@ -17312,8 +17361,8 @@ function pluginInstallRoot() {
 }
 var warnedClearToken = /* @__PURE__ */ new Set();
 function tokenFor(url2) {
-  const endpoint = endpoints.peek();
-  const token = endpoint && endpoint.url === url2 ? endpoint.token : void 0;
+  const endpoint2 = endpoints.peek();
+  const token = endpoint2 && endpoint2.url === url2 ? endpoint2.token : void 0;
   if (token && tokenOverClearHttp(url2, token) && !warnedClearToken.has(url2)) {
     warnedClearToken.add(url2);
     createLifecycle({ scope: "transport", cacheDir: PORT_DIR, logFile: "transport.log" }).log("warning", `the bearer token for ${url2} travels in clear text over plain http`, "use an https URL for the memory server");
@@ -17341,7 +17390,7 @@ function getGraphClient(url2) {
 async function withDaemon(fn, fallback, signal) {
   try {
     if (!await endpoints.get()) return fallback;
-    return await endpoints.call((endpoint) => fn(endpoint.url, signal));
+    return await endpoints.call((endpoint2) => fn(endpoint2.url, signal));
   } catch (e) {
     if (typeof fallback === "string") return JSON.stringify({ ok: false, error: explainError(e) });
     return fallback;
@@ -17363,6 +17412,36 @@ async function handleGraphIngest(root, refresh, workdir, projectId) {
       status: result.status
     });
   }, JSON.stringify({ ok: false, error: "Daemon not available" }));
+}
+function impactPayload(result) {
+  const files = result.files ?? result.changed_files;
+  return {
+    ok: true,
+    project_id: result.project_id,
+    root: result.root,
+    state: result.state,
+    hops: result.hops,
+    files: files?.map((f) => typeof f === "string" ? f : f.path),
+    symbols: (result.symbols ?? result.changed ?? []).map(fmtNode),
+    dependents: (result.dependents ?? []).map(fmtNode),
+    affected_tests: (result.affected_tests ?? []).map(fmtNode),
+    not_in_graph: result.not_in_graph ?? result.unmapped,
+    truncated: result.truncated,
+    hint: result.hint
+  };
+}
+var MAX_DIFF_CHARS = 2e6;
+async function gitDiffAgainst(root, base) {
+  if (base.startsWith("-")) throw new Error("base must be a git ref, not an option");
+  const args = ["-c", "core.quotePath=false", "diff", "--no-ext-diff", "--no-textconv", "--no-color", "--src-prefix=a/", "--dst-prefix=b/", "--relative", base, "--"];
+  const { stdout } = await execFileAsync("git", args, { cwd: root, windowsHide: true, maxBuffer: 64 * 1024 * 1024, timeout: 15e3 });
+  return stdout;
+}
+function capDiff(diff) {
+  if (diff.length <= MAX_DIFF_CHARS) return { diff, omitted: 0 };
+  const cut = diff.lastIndexOf("\n", MAX_DIFF_CHARS) + 1;
+  if (cut === 0) throw new Error(`diff exceeds ${MAX_DIFF_CHARS} characters without a line break`);
+  return { diff: diff.slice(0, cut), omitted: diff.length - cut };
 }
 var OpenCodeMemory = async (ctx, options) => {
   const opts = options ?? {};
@@ -17989,7 +18068,8 @@ ${notes.join("\n")}`;
         args: {
           root: external_exports.string().optional().describe("Project root directory"),
           id: external_exports.string().describe("Node ID from graph_symbols"),
-          limit: external_exports.number().optional().describe("Max callers to return")
+          limit: external_exports.number().optional().describe("Max callers to return"),
+          hops: external_exports.number().optional().describe("Call levels to walk (1-5); each caller carries its depth. Omit for direct callers only")
         },
         execute: async (args) => {
           return withDaemon(async (url2) => {
@@ -18001,6 +18081,7 @@ ${notes.join("\n")}`;
                 const result = await gc.callers(root, {
                   id: args.id,
                   limit: args.limit,
+                  hops: args.hops,
                   expectedProjectId: resolveProjectPerCall() ?? void 0
                 });
                 return JSON.stringify({
@@ -18016,6 +18097,123 @@ ${notes.join("\n")}`;
                 });
               }
             );
+          }, JSON.stringify({ ok: false, error: "Daemon not available" }));
+        }
+      }),
+      graph_callees: tool({
+        description: "What a node calls (outbound CALLS edges). Address it by id, or by file and line.",
+        args: {
+          root: external_exports.string().optional().describe("Project root directory"),
+          id: external_exports.string().optional().describe("Node ID"),
+          file: external_exports.string().optional().describe("File path relative to the root, used with line"),
+          line: external_exports.number().optional().describe("A line inside the function, used with file"),
+          hops: external_exports.number().optional().describe("Call levels to walk (1-5); each callee carries its depth. Omit for direct callees only")
+        },
+        execute: async (args) => {
+          return withDaemon(async (url2) => {
+            return readGuard(getGraphClient(url2), args.root ?? workdir, workdir, async (gc, root) => {
+              const result = await gc.callees(root, {
+                id: args.id,
+                file: args.file,
+                line: args.line,
+                hops: args.hops,
+                expectedProjectId: resolveProjectPerCall() ?? void 0
+              });
+              return JSON.stringify({
+                ok: true,
+                project_id: result.project_id,
+                root: result.root,
+                state: result.state,
+                id: result.id,
+                callees: result.callees.map(fmtNode),
+                truncated: result.truncated,
+                hint: result.hint
+              });
+            });
+          }, JSON.stringify({ ok: false, error: "Daemon not available" }));
+        }
+      }),
+      graph_impact: tool({
+        description: "What depends on a file (or on the function at a line): dependents by depth and the tests they reach.",
+        args: {
+          root: external_exports.string().optional().describe("Project root directory"),
+          file: external_exports.string().describe("File path relative to the root"),
+          line: external_exports.number().optional().describe("Narrow to the function that contains this line"),
+          hops: external_exports.number().optional().describe("Reference levels to walk (1-5, default 1)")
+        },
+        execute: async (args) => {
+          return withDaemon(async (url2) => {
+            return readGuard(getGraphClient(url2), args.root ?? workdir, workdir, async (gc, root) => {
+              const result = await gc.impact(root, {
+                file: args.file,
+                line: args.line,
+                hops: args.hops,
+                expectedProjectId: resolveProjectPerCall() ?? void 0
+              });
+              return JSON.stringify(impactPayload(result));
+            });
+          }, JSON.stringify({ ok: false, error: "Daemon not available" }));
+        }
+      }),
+      graph_diff_impact: tool({
+        description: "What a change touches: pass a unified diff, or a git ref as base to diff the working tree against it. Returns changed symbols, dependents and affected tests. Untracked files are not part of git diff.",
+        args: {
+          root: external_exports.string().optional().describe("Project root directory"),
+          diff: external_exports.string().optional().describe("Unified diff text (git diff output)"),
+          base: external_exports.string().optional().describe("Git ref to diff the working tree against, e.g. HEAD or main; used when diff is omitted"),
+          hops: external_exports.number().optional().describe("Reference levels to walk (1-5)")
+        },
+        execute: async (args) => {
+          return withDaemon(async (url2) => {
+            return readGuard(getGraphClient(url2), args.root ?? workdir, workdir, async (gc, root) => {
+              const diff = args.diff?.trim() ? args.diff : args.base ? await gitDiffAgainst(root, args.base) : "";
+              if (!diff.trim()) return JSON.stringify({ ok: false, error: "No changes to analyse: pass diff, or a base ref that differs from the working tree (untracked files are not part of git diff)." });
+              const capped = capDiff(diff);
+              const result = await gc.diffImpact(root, {
+                diff: capped.diff,
+                hops: args.hops,
+                expectedProjectId: resolveProjectPerCall() ?? void 0
+              });
+              return JSON.stringify({ ...impactPayload(result), ...capped.omitted ? { diff_omitted_chars: capped.omitted } : {} });
+            });
+          }, JSON.stringify({ ok: false, error: "Daemon not available" }));
+        }
+      }),
+      graph_path: tool({
+        description: "Shortest path between two nodes, each addressed by id or by file and line.",
+        args: {
+          root: external_exports.string().optional().describe("Project root directory"),
+          from_id: external_exports.string().optional().describe("Start node ID"),
+          from_file: external_exports.string().optional().describe("Start file relative to the root, used with from_line"),
+          from_line: external_exports.number().optional().describe("A line inside the start function"),
+          to_id: external_exports.string().optional().describe("End node ID"),
+          to_file: external_exports.string().optional().describe("End file relative to the root, used with to_line"),
+          to_line: external_exports.number().optional().describe("A line inside the end function"),
+          hops: external_exports.number().optional().describe("Maximum edges on the path (1-8, default 6)")
+        },
+        execute: async (args) => {
+          return withDaemon(async (url2) => {
+            return readGuard(getGraphClient(url2), args.root ?? workdir, workdir, async (gc, root) => {
+              const result = await gc.path(root, {
+                from: { id: args.from_id, file: args.from_file, line: args.from_line },
+                to: { id: args.to_id, file: args.to_file, line: args.to_line },
+                hops: args.hops,
+                expectedProjectId: resolveProjectPerCall() ?? void 0
+              });
+              return JSON.stringify({
+                ok: true,
+                project_id: result.project_id,
+                root: result.root,
+                state: result.state,
+                from: result.from,
+                to: result.to,
+                found: result.found,
+                length: result.length,
+                path: (result.path ?? []).map(fmtNode),
+                truncated: result.truncated,
+                hint: result.hint
+              });
+            });
           }, JSON.stringify({ ok: false, error: "Daemon not available" }));
         }
       }),
