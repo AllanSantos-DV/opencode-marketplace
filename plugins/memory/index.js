@@ -17,15 +17,15 @@ function truncate(s, n) {
   return s.slice(0, n - 3) + "...";
 }
 function sleep(ms, signal) {
-  return new Promise((resolve) => {
+  return new Promise((resolve2) => {
     if (signal?.aborted) {
-      resolve();
+      resolve2();
       return;
     }
-    const timer = setTimeout(resolve, ms);
+    const timer = setTimeout(resolve2, ms);
     signal?.addEventListener("abort", () => {
       clearTimeout(timer);
-      resolve();
+      resolve2();
     }, { once: true });
   });
 }
@@ -56,6 +56,7 @@ __export(config_exports, {
   configuredDaemonUrl: () => configuredDaemonUrl,
   readConfig: () => readConfig,
   saveDaemonUrl: () => saveDaemonUrl,
+  tokenOverClearHttp: () => tokenOverClearHttp,
   validateDaemonUrl: () => validateDaemonUrl,
   writeConfigPatch: () => writeConfigPatch
 });
@@ -84,6 +85,15 @@ function validateDaemonUrl(input) {
   }
   const normalized = `${url2.protocol}//${url2.hostname}${url2.port ? ":" + url2.port : ""}`;
   return { ok: true, url: normalized };
+}
+function tokenOverClearHttp(url2, token) {
+  if (!token) return false;
+  try {
+    const u = new URL(url2);
+    return u.protocol === "http:" && !LOOPBACK_HOSTS.has(u.hostname);
+  } catch {
+    return false;
+  }
 }
 function readConfig(dir) {
   const configPath = join(dir ?? CONFIG_DIR, "config.json");
@@ -139,13 +149,14 @@ function clearDaemonUrl(dir) {
     return { ok: false, error: String(e) };
   }
 }
-var CONFIG_DIR, ENV_KEY;
+var CONFIG_DIR, ENV_KEY, LOOPBACK_HOSTS;
 var init_config = __esm({
   "src/config.ts"() {
     "use strict";
     init_contracts();
     CONFIG_DIR = join(homedir(), ".opencode-memory");
     ENV_KEY = "OPENCODE_MEMORY_DAEMON_URL";
+    LOOPBACK_HOSTS = /* @__PURE__ */ new Set(["localhost", "127.0.0.1", "[::1]"]);
   }
 });
 
@@ -170,7 +181,8 @@ function readRegistry(runDir) {
     return {
       url: parsed.url,
       source,
-      features: parsed.features ?? null
+      features: parsed.features ?? null,
+      ...typeof parsed.token === "string" && parsed.token ? { token: parsed.token } : {}
     };
   } catch {
     return null;
@@ -185,7 +197,11 @@ async function healthDetail(url2, timeoutMs) {
     const data = await res.json();
     return {
       alive: true,
-      features: data.features ?? null
+      features: data.features ?? null,
+      version: typeof data.version === "string" ? data.version : null,
+      status: typeof data.status === "string" ? data.status : null,
+      checks: data.checks ?? null,
+      rerank: data.rerank ?? null
     };
   } catch {
     return { alive: false, features: null };
@@ -201,24 +217,31 @@ async function resolveDaemon(opts) {
   const env = opts?._env ?? process.env;
   const readCfg = opts?._readConfig ?? (() => readConfig());
   const configuredUrl = env.OPENCODE_MEMORY_DAEMON_URL ?? readCfg()?.daemonUrl ?? null;
-  const healthFn = opts?._health ?? health;
+  const healthFn = opts?._health ?? healthDetail;
+  const overrideToken = env[TOKEN_ENV_KEY] || readCfg()?.token || void 0;
+  const detail = (h) => ({
+    alive: typeof h === "boolean" ? h : h.alive,
+    features: typeof h === "boolean" ? null : h.features,
+    version: typeof h === "boolean" ? null : h.version ?? null
+  });
   if (configuredUrl) {
-    const h = await healthFn(configuredUrl, 3e3);
-    const alive = typeof h === "boolean" ? h : h.alive;
-    const features = typeof h === "boolean" ? null : h.features;
+    const { alive, features, version: version2 } = detail(await healthFn(configuredUrl, 3e3));
     if (alive) {
-      return { info: { url: configuredUrl, source: "configured", features }, source: "configured", configuredUrl };
+      return {
+        info: { url: configuredUrl, source: "configured", features, version: version2, ...overrideToken ? { token: overrideToken } : {} },
+        source: "configured",
+        configuredUrl
+      };
     }
     return { info: null, source: "configured-unreachable", configuredUrl };
   }
   const readReg = opts?._readRegistry ?? readRegistry;
   const reg = readReg();
   if (reg) {
-    const h = await healthFn(reg.url, 3e3);
-    const alive = typeof h === "boolean" ? h : h.alive;
-    const features = typeof h === "boolean" ? null : h.features;
+    const { alive, features, version: version2 } = detail(await healthFn(reg.url, 3e3));
     if (alive) {
-      return { info: { ...reg, features }, source: "registry", configuredUrl: null };
+      const token = overrideToken ?? reg.token;
+      return { info: { ...reg, features, version: version2, ...token ? { token } : {} }, source: "registry", configuredUrl: null };
     }
     return { info: null, source: "registry-dead", configuredUrl: null };
   }
@@ -228,18 +251,353 @@ async function discover() {
   const result = await resolveDaemon();
   return result.info;
 }
+var TOKEN_ENV_KEY;
 var init_daemon = __esm({
   "src/daemon.ts"() {
     "use strict";
     init_contracts();
     init_config();
+    TOKEN_ENV_KEY = "OPENCODE_MEMORY_TOKEN";
+  }
+});
+
+// src/minServerVersion.ts
+var MIN_SERVER_VERSION;
+var init_minServerVersion = __esm({
+  "src/minServerVersion.ts"() {
+    "use strict";
+    MIN_SERVER_VERSION = "2.49.0";
+  }
+});
+
+// src/version.ts
+function compareVersions(a, b) {
+  const [pa, pb] = [parts(a), parts(b)];
+  for (let i = 0; i < 3; i++) {
+    const d = (pa[i] ?? 0) - (pb[i] ?? 0);
+    if (d !== 0) return d;
+  }
+  return 0;
+}
+function isBelowMinimum(version2, minimum = MIN_SERVER_VERSION) {
+  return !!version2 && compareVersions(version2, minimum) < 0;
+}
+var parts;
+var init_version = __esm({
+  "src/version.ts"() {
+    "use strict";
+    init_minServerVersion();
+    parts = (v) => v.split("-")[0].split(".").map((n) => Number.parseInt(n, 10) || 0);
+  }
+});
+
+// src/notify.ts
+import { spawn } from "node:child_process";
+function buildToastScript(n) {
+  const open = n.sticky ? `<toast scenario="reminder">` : "<toast>";
+  const actions = n.sticky ? `<actions><action content="Dismiss" arguments="dismiss" activationType="system"/></actions>` : "";
+  const xml = `${open}<visual><binding template="ToastGeneric"><text>${xmlEscape(n.title)}</text><text>${xmlEscape(n.body)}</text></binding></visual>${actions}</toast>`;
+  return [
+    "[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null",
+    "[Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime] | Out-Null",
+    "$doc = New-Object Windows.Data.Xml.Dom.XmlDocument",
+    `$doc.LoadXml('${xml.replace(/'/g, "''")}')`,
+    "$toast = New-Object Windows.UI.Notifications.ToastNotification $doc",
+    `[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('${POWERSHELL_APP_ID}').Show($toast)`
+  ].join("\n");
+}
+async function notifyWindows(n, deps = {}) {
+  if ((deps.platform ?? process.platform) !== "win32") return { ok: false, error: "not Windows: no toast raised" };
+  if ((deps.env ?? process.env).OPENCODE_MEMORY_NOTIFY === "0") return { ok: false, error: "OPENCODE_MEMORY_NOTIFY=0: toasts are off" };
+  const encoded = Buffer.from(buildToastScript(n), "utf16le").toString("base64");
+  const args = ["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-EncodedCommand", encoded];
+  const res = await (deps.run ?? defaultRun)("powershell.exe", args, { windowsHide: true, timeoutMs: 15e3 });
+  return res.code === 0 ? { ok: true } : { ok: false, error: `powershell exited ${res.code}: ${(res.output ?? "").trim().slice(0, 300)}` };
+}
+var POWERSHELL_APP_ID, xmlEscape, defaultRun;
+var init_notify = __esm({
+  "src/notify.ts"() {
+    "use strict";
+    POWERSHELL_APP_ID = "{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\\WindowsPowerShell\\v1.0\\powershell.exe";
+    xmlEscape = (s) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&apos;").replace(/[\u2018-\u201B]/g, (c) => `&#x${c.charCodeAt(0).toString(16)};`);
+    defaultRun = (cmd, args, opts) => new Promise((resolve2) => {
+      const child = spawn(cmd, args, { windowsHide: opts.windowsHide, stdio: ["ignore", "pipe", "pipe"] });
+      let output = "";
+      child.stdout.on("data", (d) => {
+        output += d;
+      });
+      child.stderr.on("data", (d) => {
+        output += d;
+      });
+      const timer = setTimeout(() => child.kill(), opts.timeoutMs);
+      child.on("error", (e) => {
+        clearTimeout(timer);
+        resolve2({ code: 1, output: e.message });
+      });
+      child.on("exit", (code) => {
+        clearTimeout(timer);
+        resolve2({ code: code ?? 1, output });
+      });
+    });
+  }
+});
+
+// src/lifecycle.ts
+import { appendFileSync, mkdirSync as mkdirSync3, readFileSync as readFileSync4, renameSync as renameSync3, writeFileSync as writeFileSync3 } from "node:fs";
+import { join as join4 } from "node:path";
+function createLifecycle(deps) {
+  const now = deps.now ?? Date.now;
+  const writeLine = deps.log ?? ((line) => {
+    try {
+      mkdirSync3(deps.cacheDir, { recursive: true });
+      appendFileSync(join4(deps.cacheDir, deps.logFile), line + "\n");
+    } catch {
+    }
+  });
+  const log = (event, message, next) => writeLine(`${new Date(now()).toISOString()} [${deps.scope}] ${event} ${oneLine(message)} | next: ${oneLine(next)}`);
+  const toast = async (n) => {
+    try {
+      const res = await (deps.notify ?? notifyWindows)(n);
+      if (!res.ok) log("notify", `notification failed: ${res.error}`, "none; the log line above is the record");
+    } catch (e) {
+      log("notify", `notification failed: ${e instanceof Error ? e.message : String(e)}`, "none; the log line above is the record");
+    }
+  };
+  return { log, toast };
+}
+function writeStateFile(cacheDir, file2, state) {
+  try {
+    mkdirSync3(cacheDir, { recursive: true });
+    const tmp = join4(cacheDir, file2 + ".tmp." + process.pid);
+    writeFileSync3(tmp, JSON.stringify(state));
+    renameSync3(tmp, join4(cacheDir, file2));
+  } catch {
+  }
+}
+function readStateFile(cacheDir, file2) {
+  try {
+    return JSON.parse(readFileSync4(join4(cacheDir, file2), "utf-8"));
+  } catch {
+    return null;
+  }
+}
+var oneLine;
+var init_lifecycle = __esm({
+  "src/lifecycle.ts"() {
+    "use strict";
+    init_notify();
+    oneLine = (s) => s.replace(/\s+/g, " ").trim().slice(0, 240);
+  }
+});
+
+// src/doctor.ts
+import { readdirSync } from "node:fs";
+function installedJarVersion(dir) {
+  let best = null;
+  try {
+    for (const f of readdirSync(dir)) {
+      if (!/^mcp-memory-server-.*\.jar$/i.test(f)) continue;
+      const m = /(\d+)\.(\d+)\.(\d+)/.exec(f);
+      if (!m) continue;
+      const v = [Number(m[1]), Number(m[2]), Number(m[3])];
+      if (!best || versionGte(v, best)) best = v;
+    }
+  } catch {
+    return null;
+  }
+  return best ? best.join(".") : null;
+}
+function versionGte(a, b) {
+  return a[0] > b[0] || a[0] === b[0] && (a[1] > b[1] || a[1] === b[1] && a[2] >= b[2]);
+}
+async function check2(fn) {
+  try {
+    return await fn();
+  } catch (e) {
+    return { status: "fail", error: e instanceof Error ? e.message : String(e) };
+  }
+}
+async function runDoctor(deps) {
+  const [config2, daemon, server, update, java, jar, dashboard2, graph] = await Promise.all([
+    // 1. config — parseable? URL valid? env override?
+    check2(async () => {
+      const cfg = deps.readConfig();
+      const parts2 = [];
+      if (deps.envValue !== void 0 && deps.envValue !== "") {
+        parts2.push(`env override active: ${deps.envKey} takes precedence over config.json`);
+      }
+      if (cfg.daemonUrl) {
+        const v = deps.validateDaemonUrl(cfg.daemonUrl);
+        if (!v.ok) return { status: "fail", error: `invalid configured URL: ${v.error}` };
+        parts2.push(`configured URL ${v.url} is valid`);
+      } else {
+        parts2.push("no daemon URL configured yet");
+      }
+      if (cfg.onboarded === true && cfg.daemonUrl) parts2.push("onboarded");
+      return { status: "ok", detail: parts2.join("; ") };
+    }),
+    // 2. daemon — reachable? source?
+    check2(async () => {
+      const d = await deps.resolveDaemon();
+      if (!d.info) {
+        return {
+          status: "fail",
+          detail: `source=${d.source}`,
+          error: "no daemon discovered \u2014 run memory_setup or start the server"
+        };
+      }
+      const alive = await deps.health(d.info.url);
+      if (!alive) {
+        return {
+          status: "warn",
+          detail: `${d.info.url} (source=${d.source})`,
+          error: "daemon unreachable \u2014 health check failed"
+        };
+      }
+      if (tokenOverClearHttp(d.info.url, d.info.token)) {
+        return {
+          status: "warn",
+          detail: `${d.info.url} (source=${d.source})`,
+          error: "the bearer token travels in clear text over plain http; use an https URL"
+        };
+      }
+      return { status: "ok", detail: `${d.info.url} (source=${d.source})` };
+    }),
+    // 2b. server — version vs minimum, rerank and internal checks from /health
+    check2(async () => {
+      if (!deps.healthDetail) return { status: "ok", detail: "health detail not wired" };
+      const d = await deps.resolveDaemon();
+      if (!d.info) return { status: "warn", detail: "no daemon to inspect" };
+      const h = await deps.healthDetail(d.info.url);
+      if (!h.alive) return { status: "warn", detail: d.info.url, error: "no /health answer" };
+      return summarizeServerHealth(h);
+    }),
+    // 2c. update — outcome of the last self-update (degraded = still running, critical = cannot run)
+    check2(() => summarizeUpdateState(deps.readUpdateState?.() ?? null)),
+    // 3. java — found? path?
+    check2(async () => {
+      const java2 = await deps.resolveJava();
+      if (!java2) {
+        return { status: "fail", error: "Java runtime not found \u2014 install Temurin 21+ (adoptium.net)" };
+      }
+      return { status: "ok", detail: java2 };
+    }),
+    // 4. jar — installed? behind latest release?
+    check2(async () => {
+      if (!deps.jarExists()) {
+        return {
+          status: "fail",
+          detail: deps.serverDir(),
+          error: "server JAR not installed \u2014 run memory_setup mode=local"
+        };
+      }
+      let detail = deps.serverDir();
+      const installed = deps.installedVersion();
+      const latest = await deps.latestVersion();
+      if (installed && latest && installed !== latest) {
+        return { status: "warn", detail: `${detail} \u2014 behind latest (${installed} < ${latest}); update available` };
+      }
+      if (installed && latest) detail += ` (v${installed}, up to date)`;
+      else detail += " (version check unavailable)";
+      return { status: "ok", detail };
+    }),
+    // 5. dashboard — port file? alive? auth token present?
+    //    dead recorded port = inconsistent on-disk state -> fail (worse than an
+    //    unconfigured daemon, which is a normal pre-setup condition)
+    check2(async () => {
+      const dir = deps.portDir();
+      const port = deps.readPortFile(dir);
+      if (port === null) {
+        return { status: "warn", detail: `no port file at ${dir}`, error: "dashboard never started \u2014 call memory_dashboard to open it" };
+      }
+      const probe = await deps.isAlive(port);
+      if (!probe.alive) {
+        return { status: "fail", detail: `port file points at ${port}`, error: "dashboard not responding on recorded port" };
+      }
+      const auth = deps.readTokenFile(dir);
+      if (!auth) {
+        return { status: "warn", detail: `alive on ${port} (${probe.generation})`, error: "dashboard-auth.json missing or unreadable" };
+      }
+      return { status: "ok", detail: `alive on ${port} (generation=${probe.generation}, token present)` };
+    }),
+    // 6. graph — ready / indexing / empty
+    check2(async () => {
+      const st = await deps.graphStatus(deps.workdir);
+      if (st.state === "ready") return { status: "ok", detail: `state=ready, nodes=${st.nodes}` };
+      if (st.state === "indexing") {
+        return { status: "warn", detail: "state=indexing \u2014 try again shortly" };
+      }
+      return { status: "warn", detail: `state=${st.state} \u2014 run graph_analyze to index the project` };
+    })
+  ]);
+  const checks = { config: config2, daemon, server, update, java, jar, dashboard: dashboard2, graph };
+  return aggregate(checks);
+}
+function summarizeServerHealth(h) {
+  const rerank = h.rerank?.status ?? "n/a";
+  const detail = `v${h.version ?? "?"}, status=${h.status ?? "?"}, rerank=${rerank}`;
+  if (!h.version) {
+    return { status: "warn", detail, error: `server does not report a version; minimum supported is v${MIN_SERVER_VERSION}` };
+  }
+  if (isBelowMinimum(h.version)) {
+    return { status: "fail", detail, error: `server v${h.version} is below the minimum v${MIN_SERVER_VERSION} \u2014 upgrade it (memory_setup local)` };
+  }
+  const problems = [];
+  if (h.rerank && h.rerank.status && h.rerank.status !== "ok") {
+    problems.push(`rerank ${h.rerank.status}${h.rerank.error ? `: ${h.rerank.error}` : ""}`);
+  }
+  for (const [name, state] of Object.entries(h.checks ?? {})) {
+    if (state !== "ok") problems.push(`${name}=${state}`);
+  }
+  if (problems.length) return { status: "warn", detail, error: problems.join("; ") };
+  return { status: "ok", detail };
+}
+function summarizeUpdateState(u) {
+  if (!u) return { status: "ok", detail: "no update recorded" };
+  const versions = `${u.current}${u.latest ? ` -> ${u.latest}` : ""}`;
+  if (u.state === "critical") return { status: "fail", detail: `${u.state} ${versions}`, error: `${u.detail ?? "plugin cannot run"}; ${u.nextAction ?? ""}`.trim() };
+  if (u.state === "degraded" || u.state === "offline" || u.state === "disabled" || u.state === "available") {
+    return { status: "warn", detail: `${u.state} ${versions}`, error: [u.detail, u.nextAction].filter(Boolean).join("; ") || void 0 };
+  }
+  return { status: "ok", detail: `${u.state} ${versions}${u.state === "updated" && u.nextAction ? `; ${u.nextAction}` : ""}` };
+}
+function aggregate(checks) {
+  let worst = "ok";
+  for (const c of Object.values(checks)) {
+    if (WORST[c.status] > WORST[worst]) worst = c.status;
+  }
+  return { status: worst, checks };
+}
+function renderDoctor(report) {
+  const icon = { ok: "OK  ", warn: "WARN", fail: "FAIL" };
+  const lines = [];
+  for (const [key, c] of Object.entries(report.checks)) {
+    lines.push(`[${icon[c.status]}] ${key}${c.detail ? ` \u2014 ${c.detail}` : ""}${c.error ? ` (${c.error})` : ""}`);
+  }
+  lines.push(`overall: ${report.status}`);
+  return lines.join("\n");
+}
+var WORST;
+var init_doctor = __esm({
+  "src/doctor.ts"() {
+    "use strict";
+    init_config();
+    init_minServerVersion();
+    init_version();
+    WORST = { ok: 0, warn: 1, fail: 2 };
   }
 });
 
 // src/provision.ts
 var provision_exports = {};
 __export(provision_exports, {
+  ATTEMPT_TIMEOUT_MS: () => ATTEMPT_TIMEOUT_MS,
+  MAX_ATTEMPTS: () => MAX_ATTEMPTS,
+  PROVISION_LOCK: () => PROVISION_LOCK,
+  SETUP_LOG_FILE: () => SETUP_LOG_FILE,
+  SETUP_STATE_FILE: () => SETUP_STATE_FILE,
   acquireLock: () => acquireLock,
+  downloadJar: () => downloadJar,
   ensureServer: () => ensureServer,
   fetchLatestServerRelease: () => fetchLatestServerRelease,
   lockPath: () => lockPath,
@@ -249,10 +607,10 @@ __export(provision_exports, {
   spawnDaemon: () => spawnDaemon,
   verifySha256: () => verifySha256
 });
-import { existsSync as existsSync5, readFileSync as readFileSync5, rmSync, writeFileSync as writeFileSync4, unlinkSync as unlinkSync2 } from "node:fs";
+import { existsSync as existsSync4, readdirSync as readdirSync2, readFileSync as readFileSync5, renameSync as renameSync4, rmSync, statSync, writeFileSync as writeFileSync4, unlinkSync } from "node:fs";
 import { join as join5 } from "node:path";
 import { homedir as homedir3 } from "node:os";
-import { spawn } from "node:child_process";
+import { spawn as spawn2 } from "node:child_process";
 function serverDir() {
   return join5(homedir3(), ".opencode-memory", "server");
 }
@@ -277,13 +635,13 @@ async function fetchLatestServerRelease(opts) {
     const fetchFn = opts?._fetch ?? globalThis.fetch;
     const ac = new AbortController();
     const timer = setTimeout(() => ac.abort(), opts?._timeoutMs ?? 15e3);
-    let resp;
+    let raw;
     try {
-      resp = await fetchFn(RELEASES_API, { signal: ac.signal });
+      const resp = await fetchFn(RELEASES_API, { signal: ac.signal });
+      raw = await resp.json();
     } finally {
       clearTimeout(timer);
     }
-    const raw = await resp.json();
     let best = null;
     for (const r of raw) {
       if (r.draft || r.prerelease) continue;
@@ -312,7 +670,7 @@ async function fetchLatestServerRelease(opts) {
   }
 }
 async function resolveJava(opts) {
-  const existsFn = opts._existsSync ?? existsSync5;
+  const existsFn = opts._existsSync ?? existsSync4;
   const env = opts._env ?? process.env;
   const whichFn = opts._which ?? (async (cmd) => {
     try {
@@ -339,61 +697,82 @@ async function resolveJava(opts) {
   if (fromPath) return fromPath;
   return null;
 }
-function lockPath(dir) {
-  return join5(dir, ".provisioning.lock");
+function lockPath(dir, name = PROVISION_LOCK) {
+  return join5(dir, name);
 }
 async function acquireLock(dir, opts) {
-  const lp = lockPath(dir);
+  const lp = lockPath(dir, opts?.name);
   const timeout = opts?.timeoutMs ?? 6e4;
+  const fresh = () => {
+    const held = readLock(lp);
+    return held !== null && Date.now() - held.ts < LOCK_TTL_MS;
+  };
   try {
-    if (existsSync5(lp)) {
-      const raw = readFileSync5(lp, "utf-8");
-      const parsed = JSON.parse(raw);
-      if (parsed.ts && Date.now() - parsed.ts < LOCK_TTL_MS) {
-        const start = Date.now();
-        while (Date.now() - start < timeout) {
-          await new Promise((r) => setTimeout(r, 500));
-          if (!existsSync5(lp)) break;
-          const re = JSON.parse(readFileSync5(lp, "utf-8"));
-          if (re.ts && Date.now() - re.ts >= LOCK_TTL_MS) break;
-        }
-        if (existsSync5(lp)) {
-          const re = JSON.parse(readFileSync5(lp, "utf-8"));
-          if (re.ts && Date.now() - re.ts < LOCK_TTL_MS) return false;
-        }
-      }
+    if (fresh()) {
+      const start = Date.now();
+      while (Date.now() - start < timeout && fresh()) await new Promise((r) => setTimeout(r, 500));
+      if (fresh()) return false;
     }
-    writeFileSync4(lp, JSON.stringify({ pid: process.pid, ts: Date.now() }));
+    if (existsSync4(lp) && !fresh()) unlinkSync(lp);
+    writeFileSync4(lp, JSON.stringify({ pid: process.pid, ts: Date.now() }), { flag: "wx" });
     return true;
-  } catch {
-    return true;
+  } catch (e) {
+    return !opts?.strict && e.code !== "EEXIST";
   }
 }
-function releaseLock(dir) {
+function readLock(lp) {
   try {
-    const lp = lockPath(dir);
-    if (existsSync5(lp)) unlinkSync2(lp);
+    if (!existsSync4(lp)) return null;
+    try {
+      const parsed = JSON.parse(readFileSync5(lp, "utf-8"));
+      if (typeof parsed.ts === "number") return { pid: parsed.pid, ts: parsed.ts };
+    } catch {
+    }
+    return { ts: statSync(lp).mtimeMs };
+  } catch {
+    return null;
+  }
+}
+function releaseLock(dir, name) {
+  try {
+    const lp = lockPath(dir, name);
+    const held = readLock(lp);
+    if (held && held.pid === process.pid) unlinkSync(lp);
   } catch {
   }
 }
 async function downloadJar(url2, dest, opts) {
+  const fetchFn = opts?._fetch ?? globalThis.fetch;
+  const timeoutMs = opts?._timeoutMs ?? ATTEMPT_TIMEOUT_MS;
+  const ac = new AbortController();
+  let timer;
+  const expired = new Promise((_resolve, reject) => {
+    timer = setTimeout(() => {
+      ac.abort();
+      reject(new Error(`timed out after ${timeoutMs / 1e3}s`));
+    }, timeoutMs);
+  });
   try {
-    const fetchFn = opts?._fetch ?? globalThis.fetch;
-    const ac = new AbortController();
-    const timer = setTimeout(() => ac.abort(), opts?._timeoutMs ?? 12e4);
-    let resp;
-    try {
-      resp = await fetchFn(url2, { signal: ac.signal });
-    } finally {
-      clearTimeout(timer);
-    }
-    if (!resp.ok) return false;
-    const buf = Buffer.from(await resp.arrayBuffer());
-    const { writeFileSync: ws } = await import("node:fs");
-    ws(dest, buf);
-    return true;
+    const download = (async () => {
+      const resp = await fetchFn(url2, { signal: ac.signal });
+      if (!resp.ok) return false;
+      const part = `${dest}.tmp`;
+      writeFileSync4(part, Buffer.from(await resp.arrayBuffer()));
+      try {
+        renameSync4(part, dest);
+      } catch (e) {
+        rmSync(part, { force: true });
+        throw e;
+      }
+      return true;
+    })();
+    download.catch(() => {
+    });
+    return await Promise.race([download, expired]);
   } catch {
     return false;
+  } finally {
+    clearTimeout(timer);
   }
 }
 async function verifySha256(jarPath, sha256Url, opts) {
@@ -401,26 +780,26 @@ async function verifySha256(jarPath, sha256Url, opts) {
     const fetchFn = opts?._fetch ?? globalThis.fetch;
     const ac = new AbortController();
     const timer = setTimeout(() => ac.abort(), opts?._timeoutMs ?? 3e4);
-    let resp;
+    let expected;
     try {
-      resp = await fetchFn(sha256Url, { signal: ac.signal });
+      const resp = await fetchFn(sha256Url, { signal: ac.signal });
+      if (!resp.ok) return null;
+      expected = (await resp.text()).trim().split(/\s+/)[0]?.toLowerCase();
     } finally {
       clearTimeout(timer);
     }
-    if (!resp.ok) return false;
-    const expected = (await resp.text()).trim().split(/\s+/)[0]?.toLowerCase();
-    if (!expected || expected.length !== 64) return false;
+    if (!expected || expected.length !== 64) return null;
     const { readFileSync: rs } = await import("node:fs");
     const { createHash: createHash2 } = await import("node:crypto");
     const buf = rs(jarPath);
     const actual = createHash2("sha256").update(buf).digest("hex");
     return actual === expected;
   } catch {
-    return false;
+    return null;
   }
 }
 function spawnDaemon(javaPath, jarPath, opts) {
-  const spawnFn = opts?._spawn ?? spawn;
+  const spawnFn = opts?._spawn ?? spawn2;
   try {
     const child = spawnFn(
       javaPath,
@@ -444,11 +823,65 @@ async function waitForAnnounce(discoverFn, pollMs, timeoutMs) {
   }
   return false;
 }
+function latestJarOnDisk(dir) {
+  const version2 = installedJarVersion(dir);
+  if (!version2 || isBelowMinimum(version2)) return null;
+  try {
+    const name = readdirSync2(dir).find((f) => /^mcp-memory-server-.*\.jar$/i.test(f) && f.includes(version2));
+    return name ? { path: join5(dir, name), version: version2 } : null;
+  } catch {
+    return null;
+  }
+}
 async function ensureServer(opts) {
   const sDir = opts?._serverDir ?? serverDir();
   const discoverFn = opts?._discover ?? discover;
   const acquireFn = opts?._acquireLock ?? ((d) => acquireLock(d));
   const releaseFn = opts?._releaseLock ?? releaseLock;
+  const sleep2 = opts?._sleep ?? ((ms) => new Promise((r) => setTimeout(r, ms)));
+  const lc = opts?.lifecycle;
+  const now = opts?._now ?? Date.now;
+  const deadlineAt = now() + (opts?._deadlineMs ?? SETUP_DEADLINE_MS);
+  let expired = false;
+  const notify = async (event, body, sticky = false, severity = "info") => {
+    await lc?.toast({ event, severity, title: severity === "critical" ? "OpenCode Memory: CRITICAL" : "OpenCode Memory: server setup", body, sticky });
+  };
+  const step = async (message, next, toastBody) => {
+    lc?.log("progress", message, next);
+    if (toastBody) await notify("progress", toastBody);
+  };
+  const fail2 = async (reason) => {
+    const known = FAILURES[reason] ?? FAILURES.error;
+    const detail = known.what;
+    const next = known.next;
+    if (lc) {
+      lc.log("failed", `${reason}: ${detail}`, next);
+      await notify("failed", `${detail}. Memory is unavailable until this is fixed. Next: ${next}`, true, "critical");
+      if (opts?.stateDir) writeStateFile(opts.stateDir, SETUP_STATE_FILE, { state: "critical", reason, detail, nextAction: next, at: Date.now() });
+    }
+    return { ok: false, reason, detail, next };
+  };
+  const retry = async (label, run) => {
+    for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
+      if (now() >= deadlineAt) {
+        expired = true;
+        return null;
+      }
+      await step(`${label} attempt ${attempt}/${MAX_ATTEMPTS} (hard timeout ${ATTEMPT_TIMEOUT_MS / 1e3}s)`, attempt < MAX_ATTEMPTS ? "retries if this attempt fails" : "last attempt: a failure stops the setup", attempt === 1 ? void 0 : `${label}: attempt ${attempt}/${MAX_ATTEMPTS}.`);
+      let value = null;
+      try {
+        value = await run();
+      } catch {
+        value = null;
+      }
+      if (value) return value;
+      if (attempt < MAX_ATTEMPTS) {
+        lc?.log("progress", `${label} attempt ${attempt} failed`, `retrying in ${BACKOFF_MS[attempt - 1] / 1e3}s`);
+        await sleep2(BACKOFF_MS[attempt - 1]);
+      }
+    }
+    return null;
+  };
   try {
     const existing = await discoverFn();
     if (existing) {
@@ -463,65 +896,142 @@ async function ensureServer(opts) {
       const waitFn = opts?._waitForAnnounce ?? (() => waitForAnnounce(discoverFn, PROVISION_POLL_INTERVAL_MS, 6e4));
       const waited = await waitFn();
       if (waited) return { ok: true, reused: true, pending: true };
-      return { ok: false, reason: "lock-timeout" };
+      return await fail2("lock-timeout");
     }
     try {
+      lc?.log("start", "setting up the local memory server", "wait for the completion notice");
+      await notify("start", "Setting up the local memory server.");
       const resolveJavaFn = opts?._resolveJava ?? ((d) => resolveJava({ serverDir: d }));
       const java = await resolveJavaFn(sDir);
       if (!java) {
-        return { ok: false, reason: "no-java" };
+        return await fail2("no-java");
       }
-      const fetchReleaseFn = opts?._fetchLatestRelease ?? (() => fetchLatestServerRelease());
-      const release = await fetchReleaseFn();
-      if (!release) {
-        return { ok: false, reason: "no-release" };
-      }
-      const jarPath = join5(sDir, release.jarName);
-      if (!existsSync5(jarPath)) {
-        const dlFn = opts?._downloadJar ?? ((url2, dest) => downloadJar(url2, dest));
-        const downloaded = await dlFn(release.jarUrl, jarPath);
-        if (!downloaded) {
-          return { ok: false, reason: "download-failed" };
-        }
-      }
-      if (release.sha256Url) {
-        const verifyFn = opts?._verifySha256 ?? ((jar, url2) => verifySha256(jar, url2));
-        const valid = await verifyFn(jarPath, release.sha256Url);
-        if (!valid) {
-          try {
-            rmSync(jarPath);
-          } catch {
+      let jarPath;
+      let version2;
+      const onDisk = latestJarOnDisk(sDir);
+      if (onDisk) {
+        await step(`using the copy already on disk (${onDisk.version}); the network is not used`, "starting the server");
+        jarPath = onDisk.path;
+        version2 = onDisk.version;
+      } else {
+        const fetchReleaseFn = opts?._fetchLatestRelease ?? (() => fetchLatestServerRelease({ _timeoutMs: ATTEMPT_TIMEOUT_MS }));
+        const release = await retry("release lookup", fetchReleaseFn);
+        if (!release) return await fail2(expired ? "setup-deadline" : "no-release");
+        jarPath = join5(sDir, release.jarName);
+        version2 = release.version.join(".");
+        const staged = existsSync4(jarPath) ? jarPath : `${jarPath}.${process.pid}.part`;
+        if (staged !== jarPath) {
+          const dlFn = opts?._downloadJar ?? ((url2, dest) => downloadJar(url2, dest));
+          const downloaded = await retry("download", () => dlFn(release.jarUrl, staged));
+          if (!downloaded) {
+            try {
+              rmSync(staged, { force: true });
+            } catch {
+            }
+            return await fail2(expired ? "setup-deadline" : "download-failed");
           }
-          return { ok: false, reason: "sha256-mismatch" };
         }
+        if (!release.sha256Url) lc?.log("progress", "this release publishes no checksum; the JAR is used without verification", "nothing");
+        if (release.sha256Url) {
+          await step("verifying the checksum", "starting the server");
+          const verifyFn = opts?._verifySha256 ?? ((jar, url2) => verifySha256(jar, url2));
+          const verified = await verifyFn(staged, release.sha256Url);
+          if (verified === null) {
+            try {
+              rmSync(staged, { force: true });
+            } catch {
+            }
+            return await fail2("sha256-unverified");
+          }
+          if (!verified) {
+            try {
+              rmSync(staged);
+            } catch {
+            }
+            return await fail2("sha256-mismatch");
+          }
+        }
+        if (staged !== jarPath) renameSync4(staged, jarPath);
       }
+      await step("starting the server and waiting for it to announce itself", "the completion notice follows", "Starting the server.");
       const spawnFn = opts?._spawnDaemon ?? ((j, jar) => spawnDaemon(j, jar));
       spawnFn(java, jarPath);
       const waitFn = opts?._waitForAnnounce ?? (() => waitForAnnounce(discoverFn, PROVISION_POLL_INTERVAL_MS, PROVISION_POLL_TIMEOUT_MS));
       const announced = await waitFn();
-      return {
-        ok: announced,
-        installed: announced,
-        version: release.version.join("."),
-        ...announced ? {} : { reason: "spawn-timeout" }
-      };
+      if (!announced) return { ...await fail2("spawn-timeout"), version: version2 };
+      if (lc) {
+        lc.log("completed", `local memory server ${version2} is running`, "nothing; memory tools are available");
+        await notify("completed", `The memory server ${version2} is running.`, true);
+        if (opts?.stateDir) writeStateFile(opts.stateDir, SETUP_STATE_FILE, { state: "ready", version: version2, at: Date.now() });
+      }
+      return { ok: true, installed: true, version: version2 };
     } finally {
       releaseFn(sDir);
     }
-  } catch {
-    return { ok: false, reason: "error" };
+  } catch (e) {
+    lc?.log("error", oneLine(String(e)), "run memory_doctor");
+    return await fail2("error");
   }
 }
-var RELEASES_API, MIN_VERSION, LOCK_TTL_MS, PROVISION_POLL_INTERVAL_MS, PROVISION_POLL_TIMEOUT_MS;
+var RELEASES_API, MIN_VERSION, LOCK_TTL_MS, SETUP_DEADLINE_MS, PROVISION_POLL_INTERVAL_MS, PROVISION_POLL_TIMEOUT_MS, ATTEMPT_TIMEOUT_MS, MAX_ATTEMPTS, BACKOFF_MS, SETUP_STATE_FILE, SETUP_LOG_FILE, PROVISION_LOCK, FAILURES;
 var init_provision = __esm({
   "src/provision.ts"() {
     "use strict";
     init_daemon();
+    init_doctor();
+    init_lifecycle();
+    init_minServerVersion();
+    init_version();
     RELEASES_API = "https://api.github.com/repos/AllanSantos-DV/mcp-memory-server-releases/releases?per_page=30";
-    MIN_VERSION = [2, 19, 0];
+    MIN_VERSION = MIN_SERVER_VERSION.split(".").map(Number);
     LOCK_TTL_MS = 6e5;
+    SETUP_DEADLINE_MS = 18e4;
     PROVISION_POLL_INTERVAL_MS = 2e3;
     PROVISION_POLL_TIMEOUT_MS = 9e4;
+    ATTEMPT_TIMEOUT_MS = 6e4;
+    MAX_ATTEMPTS = 3;
+    BACKOFF_MS = [2e3, 5e3];
+    SETUP_STATE_FILE = "setup-state.json";
+    SETUP_LOG_FILE = "setup.log";
+    PROVISION_LOCK = ".provisioning.lock";
+    FAILURES = {
+      "no-java": {
+        what: "no Java runtime was found, and the memory server needs one",
+        next: 'install a Java runtime, then run memory_setup("local") again, or use memory_setup("remote", url)'
+      },
+      "no-release": {
+        what: "the list of server releases could not be fetched",
+        next: 'check the network (or a proxy) and run memory_setup("local") again'
+      },
+      "download-failed": {
+        what: "the server JAR could not be downloaded",
+        next: 'check the network (or a proxy) and run memory_setup("local") again; a partial download is discarded'
+      },
+      "sha256-mismatch": {
+        what: "the downloaded JAR does not match its published checksum and was deleted",
+        next: 'run memory_setup("local") again; if it repeats, report it, the release asset may be corrupt'
+      },
+      "sha256-unverified": {
+        what: "the checksum of the downloaded JAR could not be fetched, so the JAR was not started",
+        next: 'check the network (or a proxy) and run memory_setup("local") again; the unverified JAR was deleted'
+      },
+      "setup-deadline": {
+        what: "the setup used up its time budget before the server was ready",
+        next: 'check the network (or a proxy) and run memory_setup("local") again'
+      },
+      "spawn-timeout": {
+        what: "the server was started but did not announce itself in time",
+        next: 'run memory_doctor to see the daemon state, then memory_setup("local") again'
+      },
+      "lock-timeout": {
+        what: "another process kept the setup lock",
+        next: 'wait for the other OpenCode window to finish, then run memory_setup("local") again'
+      },
+      error: {
+        what: "the setup stopped on an unexpected error",
+        next: 'run memory_doctor and memory_setup("local") again'
+      }
+    };
   }
 });
 
@@ -2980,11 +3490,11 @@ var $ZodCIDRv6 = /* @__PURE__ */ $constructor("$ZodCIDRv6", (inst, def) => {
   def.pattern ?? (def.pattern = cidrv6);
   $ZodStringFormat.init(inst, def);
   inst._zod.check = (payload) => {
-    const parts = payload.value.split("/");
+    const parts2 = payload.value.split("/");
     try {
-      if (parts.length !== 2)
+      if (parts2.length !== 2)
         throw new Error();
-      const [address, prefix] = parts;
+      const [address, prefix] = parts2;
       if (!prefix)
         throw new Error();
       const prefixNum = Number(prefix);
@@ -10854,10 +11364,10 @@ function _readonly(Class2, innerType) {
     innerType
   });
 }
-function _templateLiteral(Class2, parts, params) {
+function _templateLiteral(Class2, parts2, params) {
   return new Class2({
     type: "template_literal",
-    parts,
+    parts: parts2,
     ...normalizeParams(params)
   });
 }
@@ -12798,10 +13308,10 @@ var ZodTemplateLiteral = /* @__PURE__ */ $constructor("ZodTemplateLiteral", (ins
   $ZodTemplateLiteral.init(inst, def);
   ZodType.init(inst, def);
 });
-function templateLiteral(parts, params) {
+function templateLiteral(parts2, params) {
   return new ZodTemplateLiteral({
     type: "template_literal",
-    parts,
+    parts: parts2,
     ...util_exports.normalizeParams(params)
   });
 }
@@ -12950,6 +13460,498 @@ tool.schema = external_exports;
 // src/index.ts
 init_daemon();
 
+// src/endpointCache.ts
+var ENDPOINT_CACHE_TTL_MS = 3e4;
+var ABSENT_ENDPOINT_TTL_MS = 2e3;
+var REFUSED_CODES = /* @__PURE__ */ new Set([
+  "ECONNREFUSED",
+  "ENOTFOUND",
+  "EAI_AGAIN",
+  "EHOSTUNREACH",
+  "ENETUNREACH",
+  "EADDRNOTAVAIL",
+  "UND_ERR_CONNECT_TIMEOUT"
+]);
+function isConnectionError(e) {
+  if (!(e instanceof Error)) return null;
+  const name = e.name;
+  if (name === "AbortError" || name === "TimeoutError") return "timeout";
+  const code = e.code ?? e.cause?.code;
+  if (code && REFUSED_CODES.has(code)) return "refused";
+  return null;
+}
+function createEndpointCache(opts) {
+  const ttl = opts.ttlMs ?? ENDPOINT_CACHE_TTL_MS;
+  const now = opts.now ?? Date.now;
+  let cached2 = null;
+  let cachedAt = -Infinity;
+  const toEndpoint = (info) => ({
+    url: info.url,
+    features: info.features ?? null,
+    version: info.version ?? null,
+    token: info.token
+  });
+  async function get() {
+    if (now() - cachedAt < (cached2 ? ttl : Math.min(ttl, ABSENT_ENDPOINT_TTL_MS))) return cached2;
+    const result = await opts.resolve();
+    cached2 = result.info ? toEndpoint(result.info) : null;
+    cachedAt = now();
+    return cached2;
+  }
+  function invalidate() {
+    cached2 = null;
+    cachedAt = -Infinity;
+  }
+  async function call(fn) {
+    const endpoint = await get();
+    if (!endpoint) throw new Error("no daemon available");
+    try {
+      return await fn(endpoint);
+    } catch (e) {
+      const kind = isConnectionError(e);
+      if (!kind) throw e;
+      invalidate();
+      if (kind === "timeout") throw e;
+      const fresh = await get();
+      if (!fresh) {
+        throw Object.assign(e, { rediscovery: "daemon.json reread: no healthy daemon announced" });
+      }
+      return await fn(fresh);
+    }
+  }
+  return { get, invalidate, call, peek: () => cached2 };
+}
+
+// src/autoUpdate.ts
+import { cpSync, existsSync as existsSync5, readFileSync as readFileSync6, rmSync as rmSync2 } from "node:fs";
+import { join as join6, sep } from "node:path";
+import { spawn as spawn3 } from "node:child_process";
+
+// src/updateCheck.ts
+init_config();
+import { readFileSync as readFileSync3, writeFileSync as writeFileSync2, renameSync as renameSync2, mkdirSync as mkdirSync2, existsSync as existsSync3 } from "node:fs";
+import { join as join3 } from "node:path";
+var DEFAULT_REGISTRY = "https://registry.npmjs.org";
+var CACHE_FILENAME = "update-cache.json";
+var DEFAULT_TTL_MS = 24 * 60 * 60 * 1e3;
+var DEFAULT_TIMEOUT_MS = 3e3;
+var SEMVER = /^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$/;
+function resolveRegistry(env = process.env) {
+  const raw = (env.OPENCODE_MEMORY_REGISTRY ?? env.NPM_CONFIG_REGISTRY ?? "").trim();
+  if (!raw) return { url: null };
+  try {
+    const parsed = new URL(raw);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") throw new Error("not http(s)");
+    const embedded = parsed.password ? decodeURIComponent(parsed.password) : void 0;
+    parsed.username = "";
+    parsed.password = "";
+    const url2 = parsed.toString().replace(/\/+$/, "");
+    if (url2 === DEFAULT_REGISTRY) return { url: null };
+    const token = env.OPENCODE_MEMORY_REGISTRY_TOKEN?.trim() || embedded;
+    if (tokenOverClearHttp(url2, token)) return { url: null, error: "the registry token would travel in clear text over http; use an https registry or a loopback mirror" };
+    return { url: url2, token };
+  } catch {
+    return { url: null, error: "the configured registry is not an http(s) URL" };
+  }
+}
+function readInstalledVersion(installRoot, _existsSync = existsSync3, _readFileSync = readFileSync3) {
+  try {
+    const pkgPath = join3(installRoot, "package.json");
+    if (!_existsSync(pkgPath)) return null;
+    const raw = _readFileSync(pkgPath, "utf-8");
+    const data = JSON.parse(raw);
+    if (typeof data.version === "string" && data.version.length > 0) return data.version;
+    return null;
+  } catch {
+    return null;
+  }
+}
+function loadCache(cacheDir, _existsSync = existsSync3, _readFileSync = readFileSync3) {
+  try {
+    const path = join3(cacheDir, CACHE_FILENAME);
+    if (!_existsSync(path)) return null;
+    const raw = _readFileSync(path, "utf-8");
+    const data = JSON.parse(raw);
+    if (typeof data.latestVersion === "string" && typeof data.checkedAt === "number") {
+      return { latestVersion: data.latestVersion, checkedAt: data.checkedAt };
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+function saveCache(cacheDir, latestVersion, now, _mkdirSync = mkdirSync2, _writeFileSync = writeFileSync2, _renameSync = renameSync2) {
+  try {
+    _mkdirSync(cacheDir, { recursive: true });
+    const dest = join3(cacheDir, CACHE_FILENAME);
+    const tmp = dest + ".tmp." + process.pid;
+    _writeFileSync(tmp, JSON.stringify({ latestVersion, checkedAt: now }));
+    _renameSync(tmp, dest);
+  } catch {
+  }
+}
+async function fetchLatestFromRegistry(pkgName, opts = {}) {
+  const _fetch = opts._fetch ?? globalThis.fetch;
+  const timeoutMs = opts._timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  if (typeof _fetch !== "function") return null;
+  const base = opts.registry?.url ?? DEFAULT_REGISTRY;
+  const url2 = `${base}/${encodeURIComponent(pkgName)}/latest`;
+  const headers = opts.registry?.token ? { authorization: `Bearer ${opts.registry.token}` } : void 0;
+  const ac = new AbortController();
+  const timer = setTimeout(() => ac.abort(), timeoutMs);
+  try {
+    const fetchResult = await Promise.race([
+      Promise.resolve(_fetch(url2, { signal: ac.signal, ...headers ? { headers } : {} })),
+      new Promise(
+        (_resolve, reject) => setTimeout(() => reject(new Error("update-check timeout")), timeoutMs).unref?.()
+      )
+    ]);
+    if (!fetchResult || typeof fetchResult !== "object" || typeof fetchResult.json !== "function") return null;
+    const data = await fetchResult.json();
+    if (typeof data.version === "string" && SEMVER.test(data.version)) return data.version;
+    return null;
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+async function checkForUpdate(opts) {
+  const { installedVersion, cacheDir } = opts;
+  if (!installedVersion) return { skipped: "no-package-json" };
+  const now = (opts._now ?? Date.now)();
+  const ttlMs = opts._ttlMs ?? DEFAULT_TTL_MS;
+  const cached2 = loadCache(cacheDir);
+  if (cached2 && now - cached2.checkedAt < ttlMs) {
+    if (cached2.latestVersion === installedVersion) return { skipped: "equal" };
+    return { latestVersion: cached2.latestVersion, installedVersion };
+  }
+  const pkgName = opts.pkgName ?? "@allansantos-dev/opencode-memory";
+  const latest = await fetchLatestFromRegistry(pkgName, {
+    _fetch: opts._fetch,
+    _timeoutMs: opts._timeoutMs,
+    registry: opts.registry
+  });
+  if (latest === null) return { skipped: "offline" };
+  saveCache(cacheDir, latest, now);
+  if (latest === installedVersion) return { skipped: "equal" };
+  return { latestVersion: latest, installedVersion };
+}
+
+// src/changelogSummary.ts
+init_version();
+var SECTION = /^## (\d+\.\d+\.\d+)\b/;
+var BUSINESS_HEADING = /^### (Neg[oó]cio|Business)\b/i;
+var ANY_HEADING = /^#{2,3} /;
+function headline(bullet) {
+  const plain = bullet.replace(/^-\s+/, "").replace(/\*\*|`/g, "").trim();
+  const cut = plain.search(/[.:](\s|$)/);
+  return (cut > 0 ? plain.slice(0, cut + 1) : plain).replace(/[.:]$/, "").trim();
+}
+function summarizeChangelog(markdown, from, to, maxChars = 600) {
+  const byVersion = /* @__PURE__ */ new Map();
+  let version2 = null;
+  let inBusiness = false;
+  for (const raw of markdown.split(/\r?\n/)) {
+    const section = SECTION.exec(raw);
+    if (section) {
+      version2 = section[1];
+      inBusiness = false;
+      continue;
+    }
+    if (!version2) continue;
+    if (BUSINESS_HEADING.test(raw)) {
+      inBusiness = true;
+      continue;
+    }
+    if (ANY_HEADING.test(raw)) {
+      inBusiness = false;
+      continue;
+    }
+    if (inBusiness && /^-\s+\S/.test(raw)) {
+      const line = headline(raw);
+      if (line) byVersion.set(version2, [...byVersion.get(version2) ?? [], line]);
+    }
+  }
+  const parts2 = [...byVersion.entries()].filter(([v]) => compareVersions(v, from) > 0 && compareVersions(v, to) <= 0).sort(([a], [b]) => compareVersions(a, b)).map(([v, lines]) => `${v}: ${lines.join("; ")}`);
+  if (parts2.length === 0) return null;
+  const joined = parts2.join(" | ");
+  return joined.length > maxChars ? `${joined.slice(0, maxChars - 1)}\u2026` : joined;
+}
+
+// src/autoUpdate.ts
+init_lifecycle();
+init_version();
+init_provision();
+init_contracts();
+var PACKAGE_NAME = "@allansantos-dev/opencode-memory";
+var ATTEMPT_TIMEOUT_MS2 = 6e4;
+var MAX_ATTEMPTS2 = 3;
+var BACKOFF_MS2 = [2e3, 5e3];
+var STATE_FILE = "update-state.json";
+var LOG_FILE = "update.log";
+var BACKUP_DIR = ".opencode-memory-backup";
+var UPDATE_LOCK = ".update.lock";
+function installPrefix(modulePath, name) {
+  const normalized = modulePath.replace(/[\\/]/g, sep);
+  const marker = `${sep}node_modules${sep}${name.split("/").join(sep)}${sep}`;
+  const idx = normalized.indexOf(marker);
+  return idx === -1 ? null : normalized.slice(0, idx);
+}
+var packageDir = (prefix, name) => join6(prefix, "node_modules", ...name.split("/"));
+function defaultVerify(prefix, name) {
+  const dir = packageDir(prefix, name);
+  try {
+    const version2 = JSON.parse(readFileSync6(join6(dir, "package.json"), "utf-8")).version;
+    if (!existsSync5(join6(dir, "dist", "index.js"))) return { ok: false, version: version2, reason: "dist/index.js missing" };
+    return { ok: true, version: version2 };
+  } catch (e) {
+    return { ok: false, reason: `package.json unreadable: ${e instanceof Error ? e.message : String(e)}` };
+  }
+}
+function defaultBackup(prefix, name) {
+  try {
+    const dest = join6(prefix, BACKUP_DIR, ...name.split("/"));
+    rmSync2(dest, { recursive: true, force: true });
+    cpSync(packageDir(prefix, name), dest, { recursive: true });
+    return true;
+  } catch {
+    return false;
+  }
+}
+function defaultRestore(prefix, name) {
+  try {
+    const src = join6(prefix, BACKUP_DIR, ...name.split("/"));
+    if (!existsSync5(src)) return false;
+    const dest = packageDir(prefix, name);
+    rmSync2(dest, { recursive: true, force: true });
+    cpSync(src, dest, { recursive: true });
+    return true;
+  } catch {
+    return false;
+  }
+}
+function defaultReadChangelog(prefix, name) {
+  try {
+    return readFileSync6(join6(packageDir(prefix, name), "CHANGELOG.md"), "utf-8");
+  } catch {
+    return null;
+  }
+}
+var UNSAFE_SHELL_ARG = /["%\r\n]/;
+function buildInstallCommand(spec, prefix, o, platform = process.platform, baseEnv = process.env) {
+  const win = platform === "win32";
+  const args = ["install", spec, "--no-audit", "--no-fund", "--no-save", "--no-package-lock", "--prefix", prefix, ...o.registry ? ["--registry", o.registry] : [], ...o.offline ? ["--offline"] : []];
+  const bad = args.find((a) => UNSAFE_SHELL_ARG.test(a));
+  if (win && bad !== void 0) throw new Error(`refusing npm argument with shell metacharacters: ${bad}`);
+  const env = { ...baseEnv };
+  if (o.registry && o.token) {
+    const host = new URL(o.registry);
+    env[`npm_config_//${host.host}${host.pathname.replace(/\/?$/, "/")}:_authToken`] = o.token;
+  }
+  return { file: win ? "npm.cmd" : "npm", args: win ? args.map((a) => `"${a}"`) : args, env, shell: win };
+}
+var defaultInstall = (spec, prefix, o) => new Promise((resolve2) => {
+  const win = process.platform === "win32";
+  let cmd;
+  try {
+    cmd = buildInstallCommand(spec, prefix, o);
+  } catch (e) {
+    resolve2({ code: 1, output: e instanceof Error ? e.message : String(e) });
+    return;
+  }
+  let child;
+  try {
+    child = spawn3(cmd.file, cmd.args, { stdio: ["ignore", "pipe", "pipe"], windowsHide: true, shell: cmd.shell, env: cmd.env });
+  } catch (e) {
+    resolve2({ code: 1, output: e instanceof Error ? e.message : String(e) });
+    return;
+  }
+  let output = "";
+  let timedOut = false;
+  child.stdout?.on("data", (d) => {
+    output += d;
+  });
+  child.stderr?.on("data", (d) => {
+    output += d;
+  });
+  const timer = setTimeout(() => {
+    timedOut = true;
+    if (win && child.pid) spawn3("taskkill", ["/PID", String(child.pid), "/T", "/F"], { windowsHide: true, stdio: "ignore" });
+    else child.kill("SIGKILL");
+  }, o.timeoutMs);
+  child.on("error", (e) => {
+    clearTimeout(timer);
+    resolve2({ code: 1, output: e.message });
+  });
+  child.on("exit", (code) => {
+    clearTimeout(timer);
+    resolve2({ code: timedOut ? 1 : code ?? 1, timedOut, output: output.slice(-400) });
+  });
+});
+function readUpdateState(cacheDir) {
+  return readStateFile(cacheDir, STATE_FILE);
+}
+async function runAutoUpdate(deps = {}) {
+  const name = deps.name ?? PACKAGE_NAME;
+  const current = deps.current ?? "";
+  const env = deps.env ?? process.env;
+  const cacheDir = deps.cacheDir ?? "";
+  const now = deps.now ?? Date.now;
+  const sleep2 = deps.sleep ?? ((ms) => new Promise((r) => setTimeout(r, ms)));
+  const { log, toast } = createLifecycle({ scope: "update", cacheDir, logFile: LOG_FILE, now, log: deps.log, notify: deps.notify });
+  const finish = (report) => {
+    if (cacheDir) writeStateFile(cacheDir, STATE_FILE, { ...report, at: now() });
+    return report;
+  };
+  const registry2 = resolveRegistry(env);
+  if (registry2.error) {
+    const next = "set OPENCODE_MEMORY_REGISTRY to an http(s) URL (or unset it to use npm's registry)";
+    log("check", registry2.error, next);
+    await toast({ event: "failed", severity: "degraded", title: "OpenCode Memory: update check skipped", body: `${registry2.error}. ${next}.`, sticky: true });
+    return finish({ state: "offline", current, detail: registry2.error, nextAction: next });
+  }
+  let latest;
+  try {
+    const res = await checkForUpdate({ installedVersion: current, cacheDir, pkgName: name, _fetch: deps.fetchImpl, _now: now, registry: registry2 });
+    if ("skipped" in res) {
+      if (res.skipped === "offline") {
+        const next = "retry at the next OpenCode start; the installed version keeps working";
+        log("check", "registry unreachable and no cached answer: offline", next);
+        return finish({ state: "offline", current, detail: "registry unreachable", nextAction: next });
+      }
+      return finish({ state: "current", current });
+    }
+    if (compareVersions(res.latestVersion, current) <= 0) return finish({ state: "current", current, latest: res.latestVersion });
+    latest = res.latestVersion;
+  } catch (e) {
+    return finish({ state: "offline", current, detail: e instanceof Error ? e.message : String(e) });
+  }
+  const prefix = installPrefix(deps.modulePath ?? "", name);
+  const manual = `npm install --prefix "${prefix ?? "<opencode cache dir>"}"${registry2.url ? ` --registry ${registry2.url}` : ""} ${name}@${latest}`;
+  if (env.OPENCODE_MEMORY_AUTO_UPDATE === "0") {
+    log("available", `version ${latest} available (installed ${current}); auto-update off`, manual);
+    return finish({ state: "disabled", current, latest, nextAction: manual, notice: `${buildUpdateHint(latest, current)} (auto-update is off: OPENCODE_MEMORY_AUTO_UPDATE=0)` });
+  }
+  if (!prefix) {
+    log("available", `version ${latest} available; this copy is a working tree and is not updated automatically`, "update the working tree with git");
+    return finish({ state: "dev-copy", current, latest, notice: `[memory update] version ${latest} is available (this copy ${current} is a working tree, not updated automatically).` });
+  }
+  const lockHeld = cacheDir ? await acquireLock(cacheDir, { timeoutMs: 0, name: UPDATE_LOCK, strict: true }) : true;
+  if (!lockHeld) {
+    log("available", `version ${latest} is available; the update lock is held by another OpenCode process or its file cannot be written`, "nothing if another process is updating; otherwise make the plugin cache folder writable");
+    return { state: "available", current, latest, detail: "the update lock is held by another OpenCode process or its file cannot be written" };
+  }
+  try {
+    const verify = deps.verify ?? defaultVerify;
+    const install = deps.install ?? defaultInstall;
+    const spec = `${name}@${latest}`;
+    const hadBackup = (deps.backup ?? defaultBackup)(prefix, name);
+    log("start", `updating ${current} -> ${latest}`, "wait for the completion notice, then restart OpenCode");
+    await toast({ event: "start", severity: "info", title: "OpenCode Memory: updating", body: `Downloading ${latest} (installed ${current}).`, sticky: false });
+    let lastReason = "";
+    const succeeded = () => {
+      const v = verify(prefix, name);
+      if (v.ok && v.version === latest) return true;
+      lastReason = v.ok ? `install left version ${v.version ?? "unknown"}, expected ${latest}` : `installed copy check failed: ${v.reason}`;
+      return false;
+    };
+    const reasonOf = (r) => r.timedOut ? `timed out after ${ATTEMPT_TIMEOUT_MS2 / 1e3}s` : `npm exited ${r.code}: ${oneLine(r.output ?? "no output")}`;
+    log("progress", "step 1: trying the copy already on disk (npm cache), no network", "falls back to the network if the cache has no copy");
+    await toast({ event: "progress", severity: "info", title: "OpenCode Memory: updating", body: "Looking for a copy already on disk before using the network.", sticky: false });
+    const cached2 = await install(spec, prefix, { offline: true, timeoutMs: ATTEMPT_TIMEOUT_MS2, registry: registry2.url, token: registry2.token });
+    let done = cached2.code === 0 && succeeded();
+    for (let attempt = 1; !done && attempt <= MAX_ATTEMPTS2; attempt++) {
+      log("progress", `network download attempt ${attempt}/${MAX_ATTEMPTS2} (hard timeout ${ATTEMPT_TIMEOUT_MS2 / 1e3}s)`, attempt < MAX_ATTEMPTS2 ? "retries once more if this attempt fails" : "last attempt: a failure leaves the installed version running");
+      await toast({ event: "progress", severity: "info", title: "OpenCode Memory: updating", body: `Download attempt ${attempt}/${MAX_ATTEMPTS2}.`, sticky: false });
+      const res = await install(spec, prefix, { offline: false, timeoutMs: ATTEMPT_TIMEOUT_MS2, registry: registry2.url, token: registry2.token });
+      if (res.code === 0 && succeeded()) {
+        done = true;
+        break;
+      }
+      lastReason = res.code === 0 ? lastReason : reasonOf(res);
+      if (attempt < MAX_ATTEMPTS2) {
+        log("progress", `attempt ${attempt} failed: ${lastReason}`, `retrying in ${BACKOFF_MS2[attempt - 1] / 1e3}s`);
+        await sleep2(BACKOFF_MS2[attempt - 1]);
+      }
+    }
+    if (done) {
+      const next = "restart OpenCode to load the new version";
+      const changes = summarizeChangelog((deps.readChangelog ?? defaultReadChangelog)(prefix, name) ?? "", current, latest);
+      const what = changes ? ` What changed: ${changes}.` : "";
+      log("completed", `updated ${current} -> ${latest}.${what}`, next);
+      await toast({ event: "completed", severity: "info", title: "OpenCode Memory: updated", body: `Updated ${current} to ${latest}.${what} Restart OpenCode to load it.`, sticky: true });
+      return finish({ state: "updated", current, latest, nextAction: next, notice: `[memory update] updated ${current} -> ${latest}.${what} Restart OpenCode to load it.` });
+    }
+    let running = verify(prefix, name);
+    let mixedCopy = false;
+    if (running.ok && running.version !== void 0 && running.version !== current && hadBackup) {
+      const restored = (deps.restore ?? defaultRestore)(prefix, name);
+      running = verify(prefix, name);
+      mixedCopy = !restored && running.ok && running.version !== current;
+    }
+    const runnable = !mixedCopy && (running.ok || hadBackup && (deps.restore ?? defaultRestore)(prefix, name) && verify(prefix, name).ok);
+    if (runnable) {
+      const next = `update manually with: ${manual}; the plugin retries at the next OpenCode start`;
+      log("failed", `update to ${latest} failed after ${MAX_ATTEMPTS2} attempts: ${lastReason}`, next);
+      await toast({ event: "failed", severity: "degraded", title: "OpenCode Memory: update failed", body: `Update to ${latest} failed (${oneLine(lastReason)}). Still running ${current}. Next: ${manual}`, sticky: true });
+      return finish({
+        state: "degraded",
+        current,
+        latest,
+        detail: lastReason,
+        nextAction: next,
+        notice: `[memory update] DEGRADED: update to ${latest} failed (${oneLine(lastReason)}); still running ${current}. Next: ${next}.`
+      });
+    }
+    const broken = mixedCopy ? `the installed copy is ${running.version}, not ${current}, and the backup could not be restored` : running.reason ?? lastReason;
+    const fix = `reinstall now with: ${manual}, then restart OpenCode`;
+    log("failed", `update to ${latest} failed and the installed copy cannot run: ${broken}; restore from backup failed`, fix);
+    await toast({ event: "failed", severity: "critical", title: "OpenCode Memory: CRITICAL", body: `The memory plugin cannot run: ${oneLine(broken)}. Fix: ${fix}`, sticky: true });
+    return finish({
+      state: "critical",
+      current,
+      latest,
+      detail: broken,
+      nextAction: fix,
+      notice: `\u{1F6A8} [memory update] CRITICAL: the memory plugin cannot run (${oneLine(broken)}). Fix now: ${fix}.`
+    });
+  } finally {
+    if (cacheDir) releaseLock(cacheDir, UPDATE_LOCK);
+  }
+}
+
+// src/serverAlert.ts
+init_minServerVersion();
+function buildServerAlert(reason, url2) {
+  if (reason === "unreachable") {
+    return [
+      "\u{1F9E0} MEMORY SERVER UNREACHABLE \u2014 configured server `" + (url2 ?? "unknown") + "` did not respond.",
+      "Memory is temporarily unavailable. NOTIFY the user, then FIX it via tool `memory_setup`",
+      '(no args = wizard; `memory_setup("remote", url)` to re-point) or open the visual panel',
+      "(`memory_dashboard`) \u2014 Server Setup card offers re-test / replace URL / clear."
+    ].join("\n");
+  }
+  return [
+    "\u{1F9E0} MEMORY DISABLED \u2014 no memory server configured or running.",
+    "Memory is NOT saving or injecting recall. NOTIFY the user and offer ONE of:",
+    '1. `memory_setup("local")` \u2014 download the server JAR and run it locally;',
+    '2. `memory_setup("remote", "http://host:port")` \u2014 point to a server already running (local LAN or remote);',
+    "3. skip for now. The visual panel (`memory_dashboard`) has the same 3 options in the Server Setup card.",
+    "Local and remote modes end with an automatic health check before memory becomes active."
+  ].join("\n");
+}
+function buildOutdatedServerAlert(version2, url2) {
+  return [
+    "\u{1F9E0} MEMORY SERVER TOO OLD \u2014 server `" + (url2 ?? "unknown") + "` is v" + version2 + ", the minimum supported is v" + MIN_SERVER_VERSION + ".",
+    'Recall and saves may misbehave. NOTIFY the user and offer `memory_setup("local")` to download the current server,',
+    "or ask the owner of the remote server to upgrade it. `memory_doctor` shows the details."
+  ].join("\n");
+}
+
+// src/index.ts
+init_version();
+
 // src/errors.ts
 var GraphError = class extends Error {
   status;
@@ -12989,8 +13991,12 @@ var MemoryHttpError = class extends Error {
 // src/client.ts
 var MemoryClient = class {
   #baseUrl;
-  constructor(baseUrl) {
+  #token;
+  #onConnectionError;
+  constructor(baseUrl, opts) {
     this.#baseUrl = baseUrl.replace(/\/+$/, "");
+    this.#token = opts?.token;
+    this.#onConnectionError = opts?.onConnectionError;
   }
   async #req(method, path, body, timeoutMs, signal) {
     const url2 = `${this.#baseUrl}${path}`;
@@ -13003,6 +14009,7 @@ var MemoryClient = class {
     }
     try {
       const headers = { "Content-Type": "application/json" };
+      if (this.#token) headers.Authorization = `Bearer ${this.#token}`;
       const init = { method, headers, signal: ac.signal };
       if (body !== void 0) init.body = JSON.stringify(body);
       const res = await fetch(url2, init);
@@ -13016,6 +14023,9 @@ var MemoryClient = class {
       }
       if (res.status === 204) return void 0;
       return await res.json();
+    } catch (e) {
+      if (isConnectionError(e)) this.#onConnectionError?.();
+      throw e;
     } finally {
       clearTimeout(timer);
       if (signal) signal.removeEventListener("abort", onExternalAbort);
@@ -13075,14 +14085,15 @@ var MemoryClient = class {
     if (metadata) body.metadata = metadata;
     return await this.#req("PUT", `/api/v1/documents/${encodeURIComponent(id)}`, body);
   }
-  async patchMetadata(id, metadata, remove) {
+  async patchMetadata(id, metadata, remove, projectId) {
     const body = {};
+    if (projectId) body.projectId = projectId;
     if (metadata) body.metadata = metadata;
     if (remove) body.remove = remove;
     await this.#req("PATCH", `/api/v1/documents/${encodeURIComponent(id)}`, body);
   }
-  async deleteDocument(id) {
-    await this.#req("DELETE", `/api/v1/documents/${encodeURIComponent(id)}`);
+  async deleteDocument(id, projectId) {
+    await this.#req("DELETE", `/api/v1/documents/${encodeURIComponent(id)}`, projectId ? { projectId } : void 0);
   }
   async feedback(id, verdict, opts) {
     const body = { verdict };
@@ -13100,9 +14111,17 @@ init_contracts();
 
 // src/graph.ts
 init_contracts();
+var OLDER_SERVER_HINT = "this server does not implement the graph REST contract grafo-rest-v1 (POST /api/v1/graph/*): upgrade mcp-memory-server (memory_setup local, or ask the owner of the remote server to upgrade)";
+function scoped(root, expectedProjectId) {
+  const body = { path: root };
+  if (expectedProjectId) body.expected_project_id = expectedProjectId;
+  return body;
+}
 var GraphClient = class {
   #baseUrl;
   #timeoutMs;
+  #token;
+  #onConnectionError;
   #inflight = /* @__PURE__ */ new Map();
   // expose for gate check (member access) — also used internally
   get inflight() {
@@ -13111,6 +14130,8 @@ var GraphClient = class {
   constructor(opts) {
     this.#baseUrl = opts.baseUrl.replace(/\/+$/, "");
     this.#timeoutMs = opts.timeoutMs ?? 15e3;
+    this.#token = opts.token;
+    this.#onConnectionError = opts.onConnectionError;
   }
   async #req(method, path, body, signal) {
     const url2 = `${this.#baseUrl}${path}`;
@@ -13123,6 +14144,7 @@ var GraphClient = class {
     }
     try {
       const headers = { "Content-Type": "application/json" };
+      if (this.#token) headers.Authorization = `Bearer ${this.#token}`;
       const init = { method, headers, signal: ac.signal };
       if (body !== void 0) init.body = JSON.stringify(body);
       const res = await fetch(url2, init);
@@ -13140,7 +14162,7 @@ var GraphClient = class {
         throw new GraphError(`HTTP ${res.status}`, {
           status: res.status,
           code: typeof parsed?.code === "string" ? parsed.code : null,
-          hint: typeof parsed?.hint === "string" ? parsed.hint : void 0,
+          hint: typeof parsed?.hint === "string" ? parsed.hint : res.status === 405 || res.status === 404 ? OLDER_SERVER_HINT : void 0,
           state: typeof parsed?.state === "string" ? parsed.state : void 0,
           retryAfter: res.headers.get("Retry-After") ?? void 0,
           mappedRoot: typeof parsed?.mappedRoot === "string" ? parsed.mappedRoot : void 0,
@@ -13149,60 +14171,48 @@ var GraphClient = class {
       }
       if (res.status === 204) return void 0;
       return await res.json();
+    } catch (e) {
+      if (isConnectionError(e)) this.#onConnectionError?.();
+      throw e;
     } finally {
       clearTimeout(timer);
       if (signal) signal.removeEventListener("abort", onExternalAbort);
     }
   }
-  async #reqGraph(path, params, signal) {
-    const qs = params ? "?" + new URLSearchParams(params).toString() : "";
-    return this.#req("GET", `/api/v1/graph${path}${qs}`, void 0, signal);
-  }
   async #postGraph(path, body, signal) {
     return this.#req("POST", `/api/v1/graph${path}`, body, signal);
   }
   async status(root, expectedProjectId, signal) {
-    const params = { root };
-    if (expectedProjectId) params.project_id = expectedProjectId;
-    return await this.#reqGraph("/status", params, signal);
+    return await this.#postGraph("/status", scoped(root, expectedProjectId), signal);
   }
+  /** `refresh` is accepted for compatibility; the contract's ingest always reindexes in the background. */
   async ingest(root, opts) {
-    const body = { root, refresh: opts?.refresh ?? false };
-    if (opts?.expectedProjectId) body.project_id = opts.expectedProjectId;
-    return await this.#postGraph("/ingest", body, opts?.signal);
+    return await this.#postGraph("/ingest", scoped(root, opts?.expectedProjectId), opts?.signal);
   }
   async symbols(root, opts) {
-    const params = { root };
-    if (opts?.query) params.q = opts.query;
-    if (opts?.limit !== void 0) params.limit = String(opts.limit);
-    if (opts?.expectedProjectId) params.project_id = opts.expectedProjectId;
-    return await this.#reqGraph("/symbols", params, opts?.signal);
+    const body = scoped(root, opts?.expectedProjectId);
+    if (opts?.query) body.query = opts.query;
+    if (opts?.limit !== void 0) body.limit = opts.limit;
+    return await this.#postGraph("/symbols", body, opts?.signal);
   }
   async search(root, opts) {
-    const params = { root, query: opts.query };
-    if (opts.topK !== void 0) params.topK = String(opts.topK);
-    if (opts.hops !== void 0) params.hops = String(opts.hops);
-    if (opts.expectedProjectId) params.project_id = opts.expectedProjectId;
-    return await this.#reqGraph("/search", params, opts.signal);
+    const body = { ...scoped(root, opts.expectedProjectId), query: opts.query };
+    if (opts.topK !== void 0) body.topK = opts.topK;
+    if (opts.hops !== void 0) body.hops = opts.hops;
+    return await this.#postGraph("/search", body, opts.signal);
   }
+  /** `limit` is accepted for compatibility; the contract's traversals take `hops`, not a limit. */
   async callers(root, opts) {
     if (!opts.id) throw new Error("id is required");
-    const params = { root, id: opts.id };
-    if (opts.limit !== void 0) params.limit = String(opts.limit);
-    if (opts.expectedProjectId) params.project_id = opts.expectedProjectId;
-    return await this.#reqGraph("/callers", params, opts.signal);
+    return await this.#postGraph("/callers", { ...scoped(root, opts.expectedProjectId), id: opts.id }, opts.signal);
   }
   async references(root, opts) {
     if (!opts.id) throw new Error("id is required");
-    const params = { root, id: opts.id };
-    if (opts.limit !== void 0) params.limit = String(opts.limit);
-    if (opts.expectedProjectId) params.project_id = opts.expectedProjectId;
-    return await this.#reqGraph("/references", params, opts.signal);
+    return await this.#postGraph("/references", { ...scoped(root, opts.expectedProjectId), id: opts.id }, opts.signal);
   }
   async tags(root, opts) {
-    const body = { root, id: opts.id, terms: opts.terms };
+    const body = { ...scoped(root, opts.expectedProjectId), id: opts.id, terms: opts.terms };
     if (opts.source) body.source = opts.source;
-    if (opts.expectedProjectId) body.project_id = opts.expectedProjectId;
     return await this.#postGraph("/tags", body, opts.signal);
   }
   async ensureReady(root, opts) {
@@ -13312,11 +14322,11 @@ function fmtNode(n) {
 }
 function explainError(e) {
   if (e instanceof GraphError) {
-    const parts = [e.message];
-    if (e.hint) parts.push(`Hint: ${e.hint}`);
-    if (e.mappedRoot) parts.push(`Mapped root: ${e.mappedRoot}`);
-    if (e.state) parts.push(`State: ${e.state}`);
-    return parts.join(" | ");
+    const parts2 = [e.message];
+    if (e.hint) parts2.push(`Hint: ${e.hint}`);
+    if (e.mappedRoot) parts2.push(`Mapped root: ${e.mappedRoot}`);
+    if (e.state) parts2.push(`State: ${e.state}`);
+    return parts2.join(" | ");
   }
   if (e instanceof Error) return e.message;
   return String(e);
@@ -13325,8 +14335,8 @@ function explainError(e) {
 // src/projectId.ts
 init_contracts();
 import { execFileSync } from "node:child_process";
-import { existsSync as existsSync3, readFileSync as readFileSync3, mkdirSync as mkdirSync2, writeFileSync as writeFileSync2, renameSync as renameSync2 } from "node:fs";
-import { join as join3, isAbsolute } from "node:path";
+import { existsSync as existsSync6, readFileSync as readFileSync7, mkdirSync as mkdirSync4, writeFileSync as writeFileSync5, renameSync as renameSync5, unlinkSync as unlinkSync2 } from "node:fs";
+import { join as join7, isAbsolute, resolve } from "node:path";
 function normalizeGitRemote(remoteUrl) {
   if (!remoteUrl) return null;
   let url2 = remoteUrl.trim();
@@ -13360,41 +14370,72 @@ function gitRemoteOriginUrl(workspacePath) {
 function gitRepoBase(workspacePath) {
   return git(["rev-parse", "--show-toplevel"], workspacePath);
 }
+var comparable = (p) => resolve(p).toLowerCase();
 function findProjectRoot(workspacePath) {
   const toplevel = gitRepoBase(workspacePath);
   if (toplevel) {
     let dir = workspacePath;
-    const top = toplevel.toLowerCase();
+    const top = comparable(toplevel);
     for (let i = 0; i < 20; i++) {
-      const candidate3 = join3(dir, ".memory", "project.json");
-      if (existsSync3(candidate3)) return dir;
-      if (dir.toLowerCase() === top) break;
-      const parent = join3(dir, "..");
+      const candidate3 = join7(dir, ".memory", "project.json");
+      if (existsSync6(candidate3)) return dir;
+      if (comparable(dir) === top) break;
+      const parent = join7(dir, "..");
       if (parent === dir) break;
       dir = parent;
     }
-    const candidate2 = join3(toplevel, ".memory", "project.json");
-    if (existsSync3(candidate2)) return toplevel;
+    const candidate2 = join7(toplevel, ".memory", "project.json");
+    if (existsSync6(candidate2)) return toplevel;
     return null;
   }
-  const candidate = join3(workspacePath, ".memory", "project.json");
-  if (existsSync3(candidate)) return workspacePath;
+  const candidate = join7(workspacePath, ".memory", "project.json");
+  if (existsSync6(candidate)) return workspacePath;
   return null;
 }
+var MAX_PROJECT_ID_LENGTH = 120;
+var OPT_OUT_FILE = "memory-off.json";
 function assertSafeProjectId(projectId) {
-  if (!projectId || projectId.length === 0) {
+  const id = (projectId ?? "").trim();
+  if (id.length === 0) {
     throw new Error("Project ID must not be empty");
   }
-  if (projectId.includes("\\") || isAbsolute(projectId) || projectId.startsWith("/") || /^[a-zA-Z]:[\\/]/.test(projectId)) {
-    throw new Error(`Project ID must not be a path: ${projectId}`);
+  if (id.length > MAX_PROJECT_ID_LENGTH) {
+    throw new Error(`Project ID must have at most ${MAX_PROJECT_ID_LENGTH} characters`);
   }
-  return projectId;
+  if (/[\u0000-\u001f\u007f]/.test(id)) {
+    throw new Error("Project ID must not contain control characters");
+  }
+  if (id.includes("\\") || isAbsolute(id) || id.startsWith("/") || /^[a-zA-Z]:[\\/]/.test(id)) {
+    throw new Error(`Project ID must not be a path: ${id}`);
+  }
+  if (id.split("/").some((segment) => segment === "." || segment === "..")) {
+    throw new Error(`Project ID must not contain '.' or '..' segments: ${id}`);
+  }
+  return id;
+}
+function memoryOptedOut(workspacePath) {
+  const toplevel = gitRepoBase(workspacePath);
+  const top = toplevel ? comparable(toplevel) : null;
+  let dir = workspacePath;
+  for (let i = 0; i < 20; i++) {
+    if (existsSync6(join7(dir, ".memory", "project.json"))) return false;
+    if (existsSync6(join7(dir, ".memory", OPT_OUT_FILE))) return true;
+    if (!top || comparable(dir) === top) break;
+    const parent = join7(dir, "..");
+    if (parent === dir) break;
+    dir = parent;
+  }
+  return false;
+}
+function envProjectId() {
+  const firstLine = (process.env.CCB_PROJECT_ID ?? "").split(/\r?\n/).find((l) => l.trim()) ?? "";
+  return firstLine.trim() ? assertSafeProjectId(firstLine) : null;
 }
 function readDeclaredProjectId(workspacePath) {
   const root = findProjectRoot(workspacePath);
   if (!root) return null;
   try {
-    const raw = readFileSync3(join3(root, ".memory", "project.json"), "utf-8");
+    const raw = readFileSync7(join7(root, ".memory", "project.json"), "utf-8");
     const data = safeJsonParse(raw, null);
     if (!data) return null;
     const meta = data.metadata;
@@ -13406,32 +14447,58 @@ function readDeclaredProjectId(workspacePath) {
   }
 }
 function validateDeclaredProjectId(input) {
-  if (!input || input.trim().length === 0) return { ok: false, error: "project_id must not be empty" };
-  const id = input.trim();
-  if (id.split("/").includes("..")) return { ok: false, error: "project_id must not contain '..' segments" };
   try {
-    return { ok: true, id: assertSafeProjectId(id) };
+    return { ok: true, id: assertSafeProjectId(input) };
   } catch (e) {
     return { ok: false, error: e instanceof Error ? e.message : String(e) };
   }
 }
+var asRecord = (value) => value && typeof value === "object" && !Array.isArray(value) ? value : {};
 function writeDeclaredProjectId(workspacePath, projectId) {
   const v = validateDeclaredProjectId(projectId);
   if (!v.ok) return v;
+  const root = findProjectRoot(workspacePath) ?? gitRepoBase(workspacePath) ?? workspacePath;
+  const dir = join7(root, ".memory");
+  const dest = join7(dir, "project.json");
+  const tmp = `${dest}.tmp.${process.pid}`;
+  if (memoryOptedOut(workspacePath) || existsSync6(join7(dir, OPT_OUT_FILE))) {
+    return { ok: false, error: `Memory is turned off for this folder (.memory/${OPT_OUT_FILE}); only the person can turn it back on by deleting that file.` };
+  }
   try {
-    const toplevel = gitRepoBase(workspacePath) ?? workspacePath;
-    const dir = join3(toplevel, ".memory");
-    mkdirSync2(dir, { recursive: true });
-    const dest = join3(dir, "project.json");
-    const tmp = dest + ".tmp." + process.pid;
-    writeFileSync2(tmp, JSON.stringify({ project_id: v.id }, null, 2));
-    renameSync2(tmp, dest);
+    let config2 = {};
+    if (existsSync6(dest)) {
+      const parsed = safeJsonParse(readFileSync7(dest, "utf-8"), null);
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        return { ok: false, error: `Existing ${dest} is unreadable; fix or remove it first.` };
+      }
+      config2 = parsed;
+    }
+    const metadata = asRecord(config2.metadata);
+    const defaults = asRecord(metadata.defaults);
+    config2 = {
+      ...config2,
+      version: config2.version ?? "1",
+      metadata: {
+        ...metadata,
+        ...typeof metadata.project_id === "string" ? { project_id: v.id } : {},
+        defaults: { ...defaults, project_id: v.id }
+      }
+    };
+    mkdirSync4(dir, { recursive: true });
+    writeFileSync5(tmp, JSON.stringify(config2, null, 2) + "\n");
+    renameSync5(tmp, dest);
     return { ok: true, path: dest };
   } catch (e) {
+    if (existsSync6(tmp)) unlinkSync2(tmp);
     return { ok: false, error: String(e) };
   }
 }
 function resolveProjectId(workspacePath) {
+  const forced = envProjectId();
+  if (forced) return forced;
+  if (memoryOptedOut(workspacePath)) {
+    throw new Error(`Memory is turned off for this folder (.memory/${OPT_OUT_FILE})`);
+  }
   const declared = readDeclaredProjectId(workspacePath);
   if (declared) return declared;
   const remote = gitRemoteOriginUrl(workspacePath);
@@ -13447,6 +14514,8 @@ function tryResolveProjectId(workspacePath) {
   }
 }
 function projectIdStrength(workspacePath) {
+  if (envProjectId()) return "env";
+  if (memoryOptedOut(workspacePath)) return "opted-out";
   const declared = readDeclaredProjectId(workspacePath);
   if (declared) return "declared";
   const remote = gitRemoteOriginUrl(workspacePath);
@@ -13680,16 +14749,16 @@ ${block.text}
 --- FIM ---`;
 }
 function buildSystemPromptInjection(ctx) {
-  const parts = [];
+  const parts2 = [];
   const recall = buildRecallContext(ctx);
-  if (recall) parts.push(recall);
+  if (recall) parts2.push(recall);
   const ingestion = ingestionCapabilityNote(ctx.features ?? null);
-  if (ingestion) parts.push(ingestion);
+  if (ingestion) parts2.push(ingestion);
   if (ctx.hasCurationDirective) {
-    parts.push(buildCurationDirective());
+    parts2.push(buildCurationDirective());
   }
-  if (parts.length === 0) return null;
-  return parts.join("\n\n");
+  if (parts2.length === 0) return null;
+  return parts2.join("\n\n");
 }
 
 // src/index.ts
@@ -13793,6 +14862,46 @@ function commitReview(input) {
   }
 }
 
+// src/redact.ts
+var EMAIL_REPLACEMENT = "[EMAIL]";
+var PATTERNS = [
+  { regex: /-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)/g, replacement: "[PRIVATE_KEY]" },
+  { regex: /(?<![a-zA-Z0-9_-])eyJ[a-zA-Z0-9_-]+\.eyJ[a-zA-Z0-9_-]+\.[a-zA-Z0-9_-]+/g, replacement: "[JWT]" },
+  { regex: /gh[opsr]_[a-zA-Z0-9]+/g, replacement: "[GH_TOKEN]" },
+  { regex: /xox[baprs]-[a-zA-Z0-9-]+/g, replacement: "[SLACK_TOKEN]" },
+  { regex: /AKIA[0-9A-Z]{16}/g, replacement: "[AWS_KEY]" },
+  { regex: /glpat-[\w-]{20,}|AIza[\w-]{35}|sk_(?:live|test)_[a-zA-Z0-9]{10,}|npm_[a-zA-Z0-9]{36}|github_pat_\w{20,}/g, replacement: "[API_KEY]" },
+  { regex: /(?<![\w-])((?:\\?["'])?[\w-]*?(?:password|passwd|secret|token|api[_-]?key)[\w-]{0,64}(?:\\?["'])?\s*[=:]\s*)(?!\\?["']?\[[A-Z_]+\](?:\\?["'\s,;]|$))(\\"(?:(?!\\").)*\\"|"(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*')/gi, replacement: (_m, prefix, value) => {
+    const q = value.startsWith('\\"') ? '\\"' : value[0];
+    return `${prefix}${q}[REDACTED]${q}`;
+  } },
+  { regex: /sk-[a-zA-Z0-9]{20,}/g, replacement: "[API_KEY]" },
+  { regex: /(Authorization:\s*)(Bearer|Basic|Token)\s+\S+/gi, replacement: (_m, prefix) => `${prefix}[REDACTED]` },
+  { regex: /(https?:\/\/)[^:\s/@]+:[^@\s/]+@/g, replacement: (_m, scheme) => `${scheme}[CREDENTIALS]@` },
+  { regex: /(?<![\w-])([\w-]*?(?:password|passwd|secret|token|api[_-]?key)[\w-]{0,64}\s*[=:]\s*)(?!\\?["']?\[[A-Z_]+\](?:\\?["'\s,;]|$))(["']?[^\s",;]+)/gi, replacement: (_m, prefix) => `${prefix}[REDACTED]` },
+  { regex: /(?<![A-Z_])([A-Z_]+=)([^\s]+)/g, replacement: (_, key) => `${key}[REDACTED]` },
+  { regex: /(?<![a-zA-Z0-9._%+-])[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g, replacement: EMAIL_REPLACEMENT }
+];
+function redact(input, opts = {}) {
+  let count = 0;
+  let text = input;
+  for (const { regex, replacement } of PATTERNS) {
+    if (opts.keepEmails && replacement === EMAIL_REPLACEMENT) continue;
+    const replacer = (match, ...groups) => {
+      count++;
+      return typeof replacement === "function" ? replacement(match, ...groups) : replacement;
+    };
+    const next = text.replace(regex, replacer);
+    if (next !== text) {
+      text = next;
+    }
+  }
+  return { text, count };
+}
+function redactSecrets(input) {
+  return redact(input, { keepEmails: true });
+}
+
 // src/transcript.ts
 var VALID_ROLES = /* @__PURE__ */ new Set(["user", "assistant"]);
 var DISCARD_TYPES = /* @__PURE__ */ new Set(["tool_call", "tool_result", "reasoning", "system", "hook", "ephemeral"]);
@@ -13808,22 +14917,22 @@ function cleanTranscript(events) {
     const text = extractText(obj.content);
     if (!text || !text.trim()) continue;
     const id = typeof obj.id === "string" ? obj.id : typeof obj.messageId === "string" ? obj.messageId : "";
-    turns.push({ role, text, id });
+    turns.push({ role, text: redactSecrets(text).text, id });
   }
   return turns;
 }
 function extractText(content) {
   if (typeof content === "string") return content;
   if (Array.isArray(content)) {
-    const parts = [];
+    const parts2 = [];
     for (const item of content) {
       if (item && typeof item === "object") {
         const obj = item;
-        if (typeof obj.text === "string") parts.push(obj.text);
-        else if (typeof obj.content === "string") parts.push(obj.content);
+        if (typeof obj.text === "string") parts2.push(obj.text);
+        else if (typeof obj.content === "string") parts2.push(obj.content);
       }
     }
-    return parts.join("\n");
+    return parts2.join("\n");
   }
   return "";
 }
@@ -13905,6 +15014,8 @@ async function runCuration(input) {
     }
     const blocks = groupIntoBlocks(turns, 12e3);
     const model = input.extractModel(messages);
+    let reviewed = 0;
+    let failed = 0;
     for (const block of blocks) {
       try {
         const curationSession = await input.client.session.create({
@@ -13919,13 +15030,410 @@ async function runCuration(input) {
             ...model ? { model } : {}
           }
         });
+        reviewed++;
       } catch {
+        failed++;
       }
     }
-    return { status: "ok" };
+    if (reviewed === 0 && failed > 0) return { status: "error", reviewed, failed };
+    return { status: "ok", reviewed, failed };
   } catch {
     return { status: "error" };
   }
+}
+function buildCurationNotice(res) {
+  if (!res.reviewed && !res.failed) return null;
+  const failed = res.failed ? `${res.reviewed ? "; " : ""}${res.failed} could not be reviewed` : "";
+  const reviewed = res.reviewed ? `${res.reviewed} block(s) of this conversation were reviewed for lessons` : "";
+  return {
+    event: res.reviewed ? "completed" : "failed",
+    severity: res.failed ? "degraded" : "info",
+    title: res.reviewed ? "OpenCode Memory: conversation reviewed" : "OpenCode Memory: conversation not reviewed",
+    body: `${reviewed}${failed}.`,
+    sticky: false
+  };
+}
+
+// src/index.ts
+init_notify();
+
+// src/docActions.ts
+var fail = (error45) => ({ ok: false, error: error45 });
+var describeError = (e) => e instanceof MemoryHttpError && e.status === 404 ? "document not found" : e instanceof Error ? e.message : String(e);
+async function ownDocument(client, projectId, id) {
+  let doc;
+  try {
+    doc = await client.getDocument(id);
+  } catch (e) {
+    return fail(describeError(e));
+  }
+  if (doc.metadata?.project_id !== projectId) return fail("document does not belong to this project");
+  return doc;
+}
+var isFailure = (v) => "ok" in v;
+async function forgetDocument(client, projectId, id) {
+  const owned = await ownDocument(client, projectId, id);
+  if (isFailure(owned)) return owned;
+  try {
+    await client.deleteDocument(id, projectId);
+    return { ok: true, id, detail: "deleted" };
+  } catch (e) {
+    return fail(describeError(e));
+  }
+}
+async function sendFeedback(client, projectId, id, verdict, opts = {}) {
+  const owned = await ownDocument(client, projectId, id);
+  if (isFailure(owned)) return owned;
+  try {
+    const res = await client.feedback(id, verdict, opts);
+    return { ok: true, id, detail: res.status ?? "recorded" };
+  } catch (e) {
+    return fail(describeError(e));
+  }
+}
+async function promoteSkill(client, projectId, id, action) {
+  const owned = await ownDocument(client, projectId, id);
+  if (isFailure(owned)) return owned;
+  if (owned.metadata?.type !== "skill" && owned.metadata?.type !== "skill_candidate") return fail("document is not a skill");
+  try {
+    if (action === "promote") {
+      if (owned.metadata?.status !== "candidate") return fail(`only a candidate can be promoted (status: ${owned.metadata?.status ?? "unknown"})`);
+      await client.patchMetadata(id, { status: "active" }, void 0, projectId);
+      return { ok: true, id, detail: "promoted to active" };
+    }
+    await client.feedback(id, "wrong", { reason: "skill invalidated by the user" });
+    await client.patchMetadata(id, { status: "invalidated" }, void 0, projectId);
+    return { ok: true, id, detail: "invalidated; removed from recall, document kept" };
+  } catch (e) {
+    return fail(describeError(e));
+  }
+}
+var NEAR_DUPLICATE_SCORE = 0.92;
+var DUPLICATE_PROBE_CHARS = 500;
+var DUPLICATE_PROBE_TIMEOUT_MS = 3e3;
+async function findNearDuplicates(client, projectId, text) {
+  try {
+    const resp = await client.search(text.slice(0, DUPLICATE_PROBE_CHARS), {
+      topK: 3,
+      metadata: { project_id: projectId },
+      timeoutMs: DUPLICATE_PROBE_TIMEOUT_MS
+    });
+    const seenIds = /* @__PURE__ */ new Set();
+    const hits = [];
+    for (const r of resp.results) {
+      if (r.score < NEAR_DUPLICATE_SCORE || seenIds.has(r.documentId)) continue;
+      seenIds.add(r.documentId);
+      hits.push({ id: r.documentId, score: r.score });
+    }
+    return hits;
+  } catch {
+    return [];
+  }
+}
+var MIGRATION_PAGE = 1e3;
+var MIGRATION_SAMPLE = 10;
+var MARK_PROJECT = "migrated_to_project";
+var MARK_COPY = "migrated_to_id";
+var failure = (id, e) => ({ id, error: e instanceof Error ? e.message : String(e) });
+async function migrateGlobalToProject(client, projectId, mode, mask = (t) => t) {
+  try {
+    const mine = await client.list({ limit: MIGRATION_PAGE, metadata: { project_id: projectId } });
+    if (mode !== "preview" && mine.data.length >= MIGRATION_PAGE) {
+      return { ok: false, error: `this project has ${MIGRATION_PAGE} or more memories; earlier copies cannot be told apart, so ${mode} is refused` };
+    }
+    const copiesByOrigin = /* @__PURE__ */ new Map();
+    for (const d of mine.data) {
+      if (d.metadata?.project_id !== projectId) continue;
+      const origin = d.metadata?.migrated_from;
+      if (typeof origin === "string") copiesByOrigin.set(origin, d.id);
+    }
+    if (mode === "undo") {
+      const failed2 = [];
+      let undone = 0;
+      for (const [origin, copyId] of copiesByOrigin) {
+        try {
+          try {
+            await client.patchMetadata(origin, void 0, [MARK_PROJECT, MARK_COPY], projectId);
+          } catch (e) {
+            if (!(e instanceof MemoryHttpError && e.status === 404)) throw e;
+          }
+          await client.deleteDocument(copyId, projectId);
+          undone++;
+        } catch (e) {
+          failed2.push(failure(copyId, e));
+        }
+      }
+      return { ok: true, mode: "undone", undone, failed: failed2 };
+    }
+    const all = await client.list({ limit: MIGRATION_PAGE });
+    const global = all.data.filter((d) => !d.metadata?.project_id);
+    const pending = global.filter((d) => !copiesByOrigin.has(d.id));
+    if (mode === "preview") {
+      return {
+        ok: true,
+        mode: "preview",
+        count: pending.length,
+        alreadyCopied: global.length - pending.length,
+        truncated: all.data.length >= MIGRATION_PAGE,
+        sample: pending.slice(0, MIGRATION_SAMPLE).map((d) => ({ id: d.id, name: mask(d.metadata?.name ?? d.content.slice(0, 60)) }))
+      };
+    }
+    const failed = [];
+    const markFailed = [];
+    let copied = 0;
+    for (const d of global) {
+      let copyId = copiesByOrigin.get(d.id);
+      if (!copyId) {
+        try {
+          const maskedMeta = Object.fromEntries(Object.entries(d.metadata ?? {}).map(([k, v]) => [k, mask(v)]));
+          const saved = await client.save(mask(d.content), { ...maskedMeta, project_id: projectId, migrated_from: d.id });
+          copyId = saved.id;
+          copied++;
+        } catch (e) {
+          failed.push(failure(d.id, e));
+          continue;
+        }
+      }
+      if (d.metadata?.[MARK_PROJECT]) continue;
+      try {
+        await client.patchMetadata(d.id, { [MARK_PROJECT]: projectId, [MARK_COPY]: copyId }, void 0, projectId);
+      } catch (e) {
+        markFailed.push(failure(d.id, e));
+      }
+    }
+    return { ok: true, mode: "copied", copied, skipped: global.length - pending.length, truncated: all.data.length >= MIGRATION_PAGE, failed, markFailed };
+  } catch (e) {
+    return { ok: false, error: describeError(e) };
+  }
+}
+
+// src/policies.ts
+import { existsSync as existsSync7, readFileSync as readFileSync8 } from "node:fs";
+var READ_ONLY_TOOLS = /* @__PURE__ */ new Set([
+  "memory_status",
+  "memory_search",
+  "memory_get",
+  "memory_list_skills",
+  "memory_recall_last",
+  "memory_skill_guide",
+  "memory_ingestion_guide",
+  "memory_doctor",
+  "memory_dashboard",
+  "memory_list",
+  "memory_policy_check",
+  "memory_recall_now",
+  "read",
+  "grep",
+  "glob",
+  "list",
+  "webfetch",
+  "websearch",
+  "codesearch",
+  "todoread",
+  "graph_status",
+  "graph_symbols",
+  "graph_search",
+  "graph_callers",
+  "graph_references",
+  "graph_analyze"
+]);
+var PolicyBlockedError = class extends Error {
+  constructor(policy) {
+    super(`Blocked by memory policy "${policy.id}": ${policy.message}`);
+    this.policy = policy;
+    this.name = "PolicyBlockedError";
+  }
+};
+var MAX_MATCH_LENGTH = 300;
+function hasRiskyRepeat(source) {
+  const open = [];
+  for (let i = 0; i < source.length; i++) {
+    const c = source[i];
+    if (c === "\\") {
+      i++;
+      continue;
+    }
+    if (c === "[") {
+      i = classEnd(source, i);
+      continue;
+    }
+    if (c === "(") open.push({ risky: false });
+    else if (c === ")") {
+      const group = open.pop();
+      if (!group) continue;
+      const repeated = /[+*{]/.test(source[i + 1] ?? "");
+      if (repeated && group.risky) return true;
+      if (open.length && (group.risky || repeated)) open[open.length - 1].risky = true;
+    } else if (open.length && (c === "+" || c === "*" || c === "}" || c === "|")) open[open.length - 1].risky = true;
+  }
+  return false;
+}
+function classEnd(source, start) {
+  let i = start + 1;
+  if (source[i] === "^") i++;
+  for (; i < source.length; i++) {
+    if (source[i] === "\\") {
+      i++;
+      continue;
+    }
+    if (source[i] === "]") return i;
+  }
+  return source.length;
+}
+var sharesAChar = (a, b) => {
+  try {
+    const ra = new RegExp(`^(?:${a})$`, "s");
+    const rb = new RegExp(`^(?:${b})$`, "s");
+    const samples = [...Array.from({ length: 256 }, (_, code) => code), 4096, 8192, 19968, 65533];
+    return samples.some((code) => {
+      const ch = String.fromCharCode(code);
+      return ra.test(ch) && rb.test(ch);
+    });
+  } catch {
+    return true;
+  }
+};
+function hasChainedRepeat(source) {
+  let prev = null;
+  let run = 1;
+  for (let i = 0; i < source.length; ) {
+    const c = source[i];
+    if (c === "|" || c === "^" || c === "$") {
+      prev = null;
+      run = 1;
+      i++;
+      continue;
+    }
+    if (c === "(" || c === ")") {
+      i++;
+      continue;
+    }
+    let end = i + 1;
+    if (c === "\\") end = Math.min(i + 2, source.length);
+    else if (c === "[") end = classEnd(source, i) + 1;
+    const atom = source.slice(i, end);
+    i = end;
+    let unbounded = false;
+    let optional2 = false;
+    const q = source[i];
+    if (q === "*" || q === "+") {
+      unbounded = true;
+      i++;
+    } else if (q === "?") {
+      optional2 = true;
+      i++;
+    } else if (q === "{") {
+      const close = source.indexOf("}", i);
+      const bounds = close < 0 ? "" : source.slice(i + 1, close);
+      if (/^\d+(,\d*)?$/.test(bounds)) {
+        if (/^\d+,$/.test(bounds)) unbounded = true;
+        i = close + 1;
+      }
+    }
+    if (source[i] === "?" && (unbounded || optional2)) i++;
+    if (unbounded) {
+      run = prev !== null && sharesAChar(prev, atom) ? run + 1 : 1;
+      if (run >= 3) return true;
+      prev = atom;
+    } else if (!optional2 && (prev === null || !sharesAChar(prev, atom))) {
+      prev = null;
+      run = 1;
+    }
+  }
+  return false;
+}
+function haystacks(args) {
+  const out = [JSON.stringify(args ?? {})];
+  const walk = (v, depth) => {
+    if (typeof v === "string") out.push(v);
+    else if (depth < 4 && v && typeof v === "object") for (const c of Object.values(v)) walk(c, depth + 1);
+  };
+  walk(args, 0);
+  return out;
+}
+var intendsBlock = (text) => /["']block["']/i.test(text);
+function loadPolicies(file2) {
+  if (!existsSync7(file2)) return { policies: [] };
+  let text = "";
+  let raw;
+  try {
+    text = readFileSync8(file2, "utf-8").replace(/^\uFEFF/, "");
+  } catch (e) {
+    return { policies: [], error: `${file2} cannot be read: ${e instanceof Error ? e.message : String(e)}`, failClosed: true };
+  }
+  try {
+    raw = JSON.parse(text);
+  } catch (e) {
+    return { policies: [], error: `${file2} is not valid JSON: ${e instanceof Error ? e.message : String(e)}`, ...intendsBlock(text) ? { failClosed: true } : {} };
+  }
+  const list = raw?.policies;
+  if (!Array.isArray(list)) return { policies: [], error: `${file2} needs a "policies" array`, ...intendsBlock(text) ? { failClosed: true } : {} };
+  const policies = [];
+  const problems = [];
+  let droppedBlock = false;
+  for (const [i, p] of list.entries()) {
+    const e = p;
+    const wasBlock = String(e?.mode).toLowerCase() === "block";
+    const drop = () => {
+      if (wasBlock) droppedBlock = true;
+    };
+    if (typeof e?.id !== "string" || !e.id || typeof e.message !== "string" || !Array.isArray(e.tools) || e.tools.length === 0) {
+      problems.push(`policy #${i + 1} needs id, message and a non-empty tools list`);
+      drop();
+      continue;
+    }
+    const readOnly = e.tools.find((t) => READ_ONLY_TOOLS.has(t));
+    if (readOnly) {
+      problems.push(`policy "${e.id}" names the read-only tool ${readOnly}; policies never apply to read tools`);
+      drop();
+      continue;
+    }
+    if (e.mode !== void 0 && e.mode !== "warn" && e.mode !== "block") {
+      problems.push(`policy "${e.id}" has mode "${String(e.mode)}"; use "warn" or "block"`);
+      drop();
+      continue;
+    }
+    if (e.match !== void 0 && e.match !== null && typeof e.match !== "string") {
+      problems.push(`policy "${e.id}" has a match that is not a string`);
+      drop();
+      continue;
+    }
+    if (e.match) {
+      if (hasRiskyRepeat(e.match) || hasChainedRepeat(e.match) || e.match.length > MAX_MATCH_LENGTH) {
+        problems.push(`policy "${e.id}" has a match expression that could backtrack catastrophically or is too long`);
+        drop();
+        continue;
+      }
+      try {
+        new RegExp(e.match);
+      } catch {
+        problems.push(`policy "${e.id}" has an invalid match expression`);
+        drop();
+        continue;
+      }
+    }
+    policies.push({ id: e.id, tools: e.tools, match: e.match, mode: e.mode ?? "warn", message: e.message });
+  }
+  if (problems.length) return { policies, error: `${file2}: ${problems.join("; ")}; the other policies stay in force`, ...droppedBlock ? { failClosed: true } : {} };
+  return { policies };
+}
+function evaluatePolicies(tool2, args, policies) {
+  const decision = { warnings: [] };
+  if (READ_ONLY_TOOLS.has(tool2)) return decision;
+  const texts = haystacks(args);
+  for (const p of policies) {
+    if (!p.tools.includes(tool2)) continue;
+    if (p.match) {
+      const re = new RegExp(p.match);
+      if (!texts.some((t) => re.test(t))) continue;
+    }
+    if (p.mode === "block") {
+      decision.block ??= p;
+    } else {
+      decision.warnings.push(p);
+    }
+  }
+  return decision;
 }
 
 // src/termExtract.ts
@@ -14197,173 +15705,29 @@ async function tagOnMiss(client, root, opts) {
 // src/dashboard.ts
 init_contracts();
 import { createServer } from "node:http";
-import { readFileSync as readFileSync6, writeFileSync as writeFileSync5, existsSync as existsSync6, mkdirSync as mkdirSync4, renameSync as renameSync4, unlinkSync as unlinkSync3 } from "node:fs";
-import { join as join6 } from "node:path";
+import { readFileSync as readFileSync10, writeFileSync as writeFileSync7, existsSync as existsSync9, mkdirSync as mkdirSync6, renameSync as renameSync7, unlinkSync as unlinkSync4 } from "node:fs";
+import { join as join9 } from "node:path";
 import { homedir as homedir4 } from "node:os";
 init_daemon();
-
-// src/doctor.ts
-import { readdirSync } from "node:fs";
-var WORST = { ok: 0, warn: 1, fail: 2 };
-function installedJarVersion(dir) {
-  let best = null;
-  try {
-    for (const f of readdirSync(dir)) {
-      if (!/^mcp-memory-server-.*\.jar$/i.test(f)) continue;
-      const m = /(\d+)\.(\d+)\.(\d+)/.exec(f);
-      if (!m) continue;
-      const v = [Number(m[1]), Number(m[2]), Number(m[3])];
-      if (!best || versionGte(v, best)) best = v;
-    }
-  } catch {
-    return null;
-  }
-  return best ? best.join(".") : null;
-}
-function versionGte(a, b) {
-  return a[0] > b[0] || a[0] === b[0] && (a[1] > b[1] || a[1] === b[1] && a[2] >= b[2]);
-}
-async function check2(fn) {
-  try {
-    return await fn();
-  } catch (e) {
-    return { status: "fail", error: e instanceof Error ? e.message : String(e) };
-  }
-}
-async function runDoctor(deps) {
-  const [config2, daemon, java, jar, dashboard2, graph] = await Promise.all([
-    // 1. config — parseable? URL valid? env override?
-    check2(async () => {
-      const cfg = deps.readConfig();
-      const parts = [];
-      if (deps.envValue !== void 0 && deps.envValue !== "") {
-        parts.push(`env override active: ${deps.envKey} takes precedence over config.json`);
-      }
-      if (cfg.daemonUrl) {
-        const v = deps.validateDaemonUrl(cfg.daemonUrl);
-        if (!v.ok) return { status: "fail", error: `invalid configured URL: ${v.error}` };
-        parts.push(`configured URL ${v.url} is valid`);
-      } else {
-        parts.push("no daemon URL configured yet");
-      }
-      if (cfg.onboarded === true && cfg.daemonUrl) parts.push("onboarded");
-      return { status: "ok", detail: parts.join("; ") };
-    }),
-    // 2. daemon — reachable? source?
-    check2(async () => {
-      const d = await deps.resolveDaemon();
-      if (!d.info) {
-        return {
-          status: "fail",
-          detail: `source=${d.source}`,
-          error: "no daemon discovered \u2014 run memory_setup or start the server"
-        };
-      }
-      const alive = await deps.health(d.info.url);
-      if (!alive) {
-        return {
-          status: "warn",
-          detail: `${d.info.url} (source=${d.source})`,
-          error: "daemon unreachable \u2014 health check failed"
-        };
-      }
-      return { status: "ok", detail: `${d.info.url} (source=${d.source})` };
-    }),
-    // 3. java — found? path?
-    check2(async () => {
-      const java2 = await deps.resolveJava();
-      if (!java2) {
-        return { status: "fail", error: "Java runtime not found \u2014 install Temurin 21+ (adoptium.net)" };
-      }
-      return { status: "ok", detail: java2 };
-    }),
-    // 4. jar — installed? behind latest release?
-    check2(async () => {
-      if (!deps.jarExists()) {
-        return {
-          status: "fail",
-          detail: deps.serverDir(),
-          error: "server JAR not installed \u2014 run memory_setup mode=local"
-        };
-      }
-      let detail = deps.serverDir();
-      const installed = deps.installedVersion();
-      const latest = await deps.latestVersion();
-      if (installed && latest && installed !== latest) {
-        return { status: "warn", detail: `${detail} \u2014 behind latest (${installed} < ${latest}); update available` };
-      }
-      if (installed && latest) detail += ` (v${installed}, up to date)`;
-      else detail += " (version check unavailable)";
-      return { status: "ok", detail };
-    }),
-    // 5. dashboard — port file? alive? auth token present?
-    //    dead recorded port = inconsistent on-disk state -> fail (worse than an
-    //    unconfigured daemon, which is a normal pre-setup condition)
-    check2(async () => {
-      const dir = deps.portDir();
-      const port = deps.readPortFile(dir);
-      if (port === null) {
-        return { status: "warn", detail: `no port file at ${dir}`, error: "dashboard never started \u2014 call memory_dashboard to open it" };
-      }
-      const probe = await deps.isAlive(port);
-      if (!probe.alive) {
-        return { status: "fail", detail: `port file points at ${port}`, error: "dashboard not responding on recorded port" };
-      }
-      const auth = deps.readTokenFile(dir);
-      if (!auth) {
-        return { status: "warn", detail: `alive on ${port} (${probe.generation})`, error: "dashboard-auth.json missing or unreadable" };
-      }
-      return { status: "ok", detail: `alive on ${port} (generation=${probe.generation}, token present)` };
-    }),
-    // 6. graph — ready / indexing / empty
-    check2(async () => {
-      const st = await deps.graphStatus(deps.workdir);
-      if (st.state === "ready") return { status: "ok", detail: `state=ready, nodes=${st.nodes}` };
-      if (st.state === "indexing") {
-        return { status: "warn", detail: "state=indexing \u2014 try again shortly" };
-      }
-      return { status: "warn", detail: `state=${st.state} \u2014 run graph_analyze to index the project` };
-    })
-  ]);
-  const checks = { config: config2, daemon, java, jar, dashboard: dashboard2, graph };
-  return aggregate(checks);
-}
-function aggregate(checks) {
-  let worst = "ok";
-  for (const c of Object.values(checks)) {
-    if (WORST[c.status] > WORST[worst]) worst = c.status;
-  }
-  return { status: worst, checks };
-}
-function renderDoctor(report) {
-  const icon = { ok: "OK  ", warn: "WARN", fail: "FAIL" };
-  const lines = [];
-  for (const [key, c] of Object.entries(report.checks)) {
-    lines.push(`[${icon[c.status]}] ${key}${c.detail ? ` \u2014 ${c.detail}` : ""}${c.error ? ` (${c.error})` : ""}`);
-  }
-  lines.push(`overall: ${report.status}`);
-  return lines.join("\n");
-}
-
-// src/dashboard.ts
+init_doctor();
 init_config();
 
 // src/authToken.ts
 init_contracts();
 import { randomBytes, createHash, timingSafeEqual } from "node:crypto";
-import { existsSync as existsSync4, readFileSync as readFileSync4, writeFileSync as writeFileSync3, renameSync as renameSync3, unlinkSync, mkdirSync as mkdirSync3 } from "node:fs";
-import { join as join4 } from "node:path";
+import { existsSync as existsSync8, readFileSync as readFileSync9, writeFileSync as writeFileSync6, renameSync as renameSync6, unlinkSync as unlinkSync3, mkdirSync as mkdirSync5 } from "node:fs";
+import { join as join8 } from "node:path";
 function generateToken() {
   return randomBytes(32).toString("hex");
 }
 function authFilePath(dir) {
-  return join4(dir, "dashboard-auth.json");
+  return join8(dir, "dashboard-auth.json");
 }
 function readTokenFile(dir) {
   try {
     const file2 = authFilePath(dir);
-    if (!existsSync4(file2)) return null;
-    const raw = readFileSync4(file2, "utf-8");
+    if (!existsSync8(file2)) return null;
+    const raw = readFileSync9(file2, "utf-8");
     const parsed = JSON.parse(raw);
     if (typeof parsed.token !== "string" || !/^[0-9a-f]{64}$/.test(parsed.token)) return null;
     return { token: parsed.token, issuedAt: typeof parsed.issuedAt === "number" ? parsed.issuedAt : 0 };
@@ -14382,15 +15746,15 @@ async function readTokenFileWithRetry(dir, opts) {
   throw new Error(`dashboard-auth.json missing, unreadable or corrupt on reused dashboard after ${retries + 1} reads`);
 }
 function writeTokenFile(dir, token) {
-  mkdirSync3(dir, { recursive: true });
+  mkdirSync5(dir, { recursive: true });
   const file2 = authFilePath(dir);
   const tmp = `${file2}.tmp.${process.pid}`;
-  writeFileSync3(tmp, JSON.stringify({ token, issuedAt: Date.now() }));
+  writeFileSync6(tmp, JSON.stringify({ token, issuedAt: Date.now() }));
   try {
-    renameSync3(tmp, file2);
+    renameSync6(tmp, file2);
   } catch (e) {
     try {
-      unlinkSync(tmp);
+      unlinkSync3(tmp);
     } catch {
     }
     throw e;
@@ -14431,13 +15795,13 @@ var FailureWindow = class {
 
 // src/dashboard.ts
 function portFilePath(dir) {
-  return join6(dir, "dashboard-port.json");
+  return join9(dir, "dashboard-port.json");
 }
 function readPortFile(dir) {
   try {
     const p = portFilePath(dir);
-    if (!existsSync6(p)) return null;
-    const raw = readFileSync6(p, "utf-8");
+    if (!existsSync9(p)) return null;
+    const raw = readFileSync10(p, "utf-8");
     const data = safeJsonParse(raw, null);
     if (data && typeof data.port === "number" && data.port > 0) return data.port;
     return null;
@@ -14447,15 +15811,15 @@ function readPortFile(dir) {
 }
 function writePortFile(dir, port) {
   try {
-    mkdirSync4(dir, { recursive: true });
+    mkdirSync6(dir, { recursive: true });
     const file2 = portFilePath(dir);
     const tmp = `${file2}.tmp.${process.pid}`;
-    writeFileSync5(tmp, JSON.stringify({ port }));
+    writeFileSync7(tmp, JSON.stringify({ port }));
     try {
-      renameSync4(tmp, file2);
+      renameSync7(tmp, file2);
     } catch (e) {
       try {
-        unlinkSync3(tmp);
+        unlinkSync4(tmp);
       } catch {
       }
       throw e;
@@ -14843,9 +16207,9 @@ var MemoryDashboard = class {
   constructor(opts) {
     this.#cwdProvider = opts?.cwdProvider ?? (() => process.cwd());
     this.#provisioner = opts?.provisioner ?? (() => Promise.resolve({ ok: false, reason: "no-provisioner" }));
-    this.#clientFactory = opts?.clientFactory ?? ((u) => new MemoryClient(u));
+    this.#clientFactory = opts?.clientFactory ?? ((u, token) => new MemoryClient(u, { token }));
     this.#configDir = opts?._configDir ?? CONFIG_DIR;
-    this.#portDir = opts?._portDir ?? join6(homedir4(), ".opencode-memory");
+    this.#portDir = opts?._portDir ?? join9(homedir4(), ".opencode-memory");
     this.#readPortFileFn = opts?._readPortFile ?? readPortFile;
     this.#adoptTokenFn = opts?._adoptTokenRead ?? ((dir) => readTokenFileWithRetry(dir));
     this.#freshTokenFn = opts?._freshTokenRead ?? readTokenFile;
@@ -14865,10 +16229,11 @@ var MemoryDashboard = class {
     this.#healthProbeFn = opts?._healthProbe ?? (async (url2) => ({ ok: await health(url2, 5e3) }));
     this.#healthVerifyFn = opts?._healthVerify ?? (async (url2) => ({ ok: await health(url2, 5e3) }));
   }
-  #getClient(url2) {
-    if (!this.#clientCache || this.#clientUrl !== url2) {
-      this.#clientCache = this.#clientFactory(url2);
-      this.#clientUrl = url2;
+  #getClient(info) {
+    const key = `${info.url}|${info.token ?? ""}`;
+    if (!this.#clientCache || this.#clientUrl !== key) {
+      this.#clientCache = this.#clientFactory(info.url, info.token);
+      this.#clientUrl = key;
     }
     return this.#clientCache;
   }
@@ -14881,7 +16246,7 @@ var MemoryDashboard = class {
       const result = await this.#resolveDaemonFn();
       if (result.info) {
         this.#url = result.info.url;
-        this.#getClient(result.info.url);
+        this.#getClient(result.info);
         return this.#url;
       }
     } catch {
@@ -14892,7 +16257,7 @@ var MemoryDashboard = class {
         const result = await this.#resolveDaemonFn();
         if (result.info) {
           this.#url = result.info.url;
-          this.#getClient(result.info.url);
+          this.#getClient(result.info);
           return this.#url;
         }
       }
@@ -14916,7 +16281,7 @@ var MemoryDashboard = class {
         strength,
         fragile,
         hasConfig: !!config2.daemonUrl,
-        configPath: join6(this.#configDir, "config.json"),
+        configPath: join9(this.#configDir, "config.json"),
         workdir: cwd
       },
       recent: [],
@@ -14937,16 +16302,16 @@ var MemoryDashboard = class {
         snap.daemon.online = true;
         snap.daemon.url = result.info.url;
         snap.server.online = true;
-        this.#getClient(result.info.url);
+        this.#getClient(result.info);
         try {
-          const client = this.#getClient(result.info.url);
+          const client = this.#getClient(result.info);
           const health2 = await client.health();
           snap.daemon.version = health2.version;
           snap.daemon.status = health2.status;
         } catch {
         }
         try {
-          const client = this.#getClient(result.info.url);
+          const client = this.#getClient(result.info);
           const metaFilter = {};
           if (pid) metaFilter.project_id = pid;
           const list = await client.list({ limit: 8, metadata: Object.keys(metaFilter).length > 0 ? metaFilter : void 0 });
@@ -14958,7 +16323,7 @@ var MemoryDashboard = class {
         } catch {
         }
         try {
-          const client = this.#getClient(result.info.url);
+          const client = this.#getClient(result.info);
           const metaFilter = {};
           if (pid) metaFilter.project_id = pid;
           const list = await client.list({ metadata: Object.keys(metaFilter).length > 0 ? metaFilter : void 0 });
@@ -15114,7 +16479,7 @@ var MemoryDashboard = class {
       return {
         ok: false,
         mode,
-        error: `provision failed: ${prov.reason ?? "unknown"} \u2014 or try memory_setup("remote", url) to point to an already-running server`
+        error: `CRITICAL: the memory server is not running. provision failed: ${prov.reason ?? "unknown"}${prov.detail ? ` (${prov.detail})` : ""}. Next: ${prov.next ? `${prov.next}, or ` : ""}try memory_setup("remote", url) to point to an already-running server`
       };
     }
     try {
@@ -15147,11 +16512,11 @@ var MemoryDashboard = class {
     this.url = null;
     this.#token = null;
     if (!server) return;
-    await new Promise((resolve) => {
+    await new Promise((resolve2) => {
       try {
-        server.close(() => resolve());
+        server.close(() => resolve2());
       } catch {
-        resolve();
+        resolve2();
       }
     });
   }
@@ -15176,12 +16541,12 @@ var MemoryDashboard = class {
           }
         }
       }
-      return new Promise((resolve, reject) => {
+      return new Promise((resolve2, reject) => {
         let settled = false;
         const settleResolve = (v) => {
           if (settled) return;
           settled = true;
-          resolve(v);
+          resolve2(v);
         };
         const settleReject = (e) => {
           if (settled) return;
@@ -15265,7 +16630,7 @@ var MemoryDashboard = class {
    * race winner's live auth dashboard (reading its token loudly, never writing) or
    * keeps our port and only then generates+persists ours.
    */
-  async #finalizeBind(server, actualPort, ok, fail) {
+  async #finalizeBind(server, actualPort, ok, fail2) {
     this.#server = server;
     this.#url = `http://127.0.0.1:${actualPort}`;
     this.url = this.#url;
@@ -15297,7 +16662,7 @@ var MemoryDashboard = class {
         this.#url = null;
         this.url = null;
         this.#bootstrapUrl = null;
-        fail(new Error(`adopted dashboard on port ${after} died before handshake completed`));
+        fail2(new Error(`adopted dashboard on port ${after} died before handshake completed`));
         return;
       }
       const found = await this.#adoptTokenFn(this.#portDir);
@@ -15446,7 +16811,7 @@ var MemoryDashboard = class {
       return;
     }
     if (path === "/api/config" && method === "GET") {
-      const config2 = this.getServerConfig();
+      const { token: _token, ...config2 } = this.getServerConfig();
       res.writeHead(200, { "Content-Type": "application/json" });
       res.end(JSON.stringify(config2));
       return;
@@ -15538,101 +16903,160 @@ var MemoryDashboard = class {
 };
 
 // src/index.ts
+init_doctor();
 init_config();
 init_contracts();
 init_provision();
+init_lifecycle();
 
-// src/updateCheck.ts
-import { readFileSync as readFileSync7, writeFileSync as writeFileSync6, renameSync as renameSync5, mkdirSync as mkdirSync5, existsSync as existsSync7 } from "node:fs";
-import { join as join7 } from "node:path";
-var CACHE_FILENAME = "update-cache.json";
-var DEFAULT_TTL_MS = 24 * 60 * 60 * 1e3;
-var DEFAULT_TIMEOUT_MS = 3e3;
-function readInstalledVersion(installRoot, _existsSync = existsSync7, _readFileSync = readFileSync7) {
-  try {
-    const pkgPath = join7(installRoot, "package.json");
-    if (!_existsSync(pkgPath)) return null;
-    const raw = _readFileSync(pkgPath, "utf-8");
-    const data = JSON.parse(raw);
-    if (typeof data.version === "string" && data.version.length > 0) return data.version;
-    return null;
-  } catch {
-    return null;
-  }
+// src/setupNudge.ts
+var SERVERLESS_TOOLS = /* @__PURE__ */ new Set([
+  "memory_setup",
+  "memory_status",
+  "memory_doctor",
+  "memory_dashboard",
+  "memory_set_project",
+  "memory_skill_guide",
+  "memory_ingestion_guide"
+]);
+var MAX_TRACKED = 500;
+function remember(set2, value) {
+  set2.add(value);
+  if (set2.size > MAX_TRACKED) set2.delete(set2.values().next().value);
 }
-function loadCache(cacheDir, _existsSync = existsSync7, _readFileSync = readFileSync7) {
-  try {
-    const path = join7(cacheDir, CACHE_FILENAME);
-    if (!_existsSync(path)) return null;
-    const raw = _readFileSync(path, "utf-8");
-    const data = JSON.parse(raw);
-    if (typeof data.latestVersion === "string" && typeof data.checkedAt === "number") {
-      return { latestVersion: data.latestVersion, checkedAt: data.checkedAt };
+function createSetupNudge(deps) {
+  const offered = /* @__PURE__ */ new Set();
+  const pending = /* @__PURE__ */ new Set();
+  return {
+    async before(call) {
+      try {
+        if (!call.tool.startsWith("memory_") || SERVERLESS_TOOLS.has(call.tool)) return;
+        if (offered.has(call.sessionID)) return;
+        if (await deps.needsSetup()) remember(pending, call.callID);
+      } catch {
+      }
+    },
+    async after(call, output) {
+      try {
+        if (!pending.delete(call.callID)) return;
+        if (offered.has(call.sessionID)) return;
+        remember(offered, call.sessionID);
+        output.output = `${output.output}
+
+${await deps.menu()}`;
+      } catch {
+      }
     }
-    return null;
-  } catch {
-    return null;
-  }
+  };
 }
-function saveCache(cacheDir, latestVersion, now, _mkdirSync = mkdirSync5, _writeFileSync = writeFileSync6, _renameSync = renameSync5) {
+
+// src/v2.ts
+var quiet = async (run) => {
   try {
-    _mkdirSync(cacheDir, { recursive: true });
-    const dest = join7(cacheDir, CACHE_FILENAME);
-    const tmp = dest + ".tmp." + process.pid;
-    _writeFileSync(tmp, JSON.stringify({ latestVersion, checkedAt: now }));
-    _renameSync(tmp, dest);
+    await run();
   } catch {
   }
+};
+function toJsonSchema(args) {
+  if (Object.keys(args).length === 0) return { type: "object", properties: {}, additionalProperties: false };
+  const { $schema, ...schema } = external_exports.toJSONSchema(external_exports.object(args));
+  void $schema;
+  return schema;
 }
-async function fetchLatestFromRegistry(pkgName, opts = {}) {
-  const _fetch = opts._fetch ?? globalThis.fetch;
-  const timeoutMs = opts._timeoutMs ?? DEFAULT_TIMEOUT_MS;
-  if (typeof _fetch !== "function") return null;
-  const url2 = `https://registry.npmjs.org/${encodeURIComponent(pkgName)}/latest`;
-  const ac = new AbortController();
-  const timer = setTimeout(() => ac.abort(), timeoutMs);
-  try {
-    const fetchResult = await Promise.race([
-      Promise.resolve(_fetch(url2, { signal: ac.signal })),
-      new Promise(
-        (_resolve, reject) => setTimeout(() => reject(new Error("update-check timeout")), timeoutMs).unref?.()
-      )
-    ]);
-    if (!fetchResult || typeof fetchResult !== "object" || typeof fetchResult.json !== "function") return null;
-    const data = await fetchResult.json();
-    if (typeof data.version === "string" && data.version.length > 0) return data.version;
-    return null;
-  } catch {
-    return null;
-  } finally {
-    clearTimeout(timer);
-  }
-}
-async function checkForUpdate(opts) {
-  const { installedVersion, cacheDir } = opts;
-  if (!installedVersion) return { skipped: "no-package-json" };
-  const now = (opts._now ?? Date.now)();
-  const ttlMs = opts._ttlMs ?? DEFAULT_TTL_MS;
-  const cached2 = loadCache(cacheDir);
-  if (cached2 && now - cached2.checkedAt < ttlMs) {
-    if (cached2.latestVersion === installedVersion) return { skipped: "equal" };
-    return { latestVersion: cached2.latestVersion, installedVersion };
-  }
-  const pkgName = opts.pkgName ?? "@allansantos-dev/opencode-memory";
-  const latest = await fetchLatestFromRegistry(pkgName, {
-    _fetch: opts._fetch,
-    _timeoutMs: opts._timeoutMs
-  });
-  if (latest === null) return { skipped: "offline" };
-  saveCache(cacheDir, latest, now);
-  if (latest === installedVersion) return { skipped: "equal" };
-  return { latestVersion: latest, installedVersion };
+var toContent = (result) => {
+  if (typeof result === "string") return result;
+  const output = result?.output;
+  return typeof output === "string" ? output : JSON.stringify(result);
+};
+function createV2Plugin(id, server) {
+  return {
+    id,
+    async setup(ctx) {
+      const directory = ctx.location.directory ?? ctx.location.project?.directory;
+      const hooks = await server({ directory, worktree: directory }, ctx.options);
+      const hook = (name) => {
+        const candidate = hooks[name];
+        return typeof candidate === "function" ? candidate : void 0;
+      };
+      const system = hook("experimental.chat.system.transform");
+      if (system) {
+        await ctx.session.hook("context", (event) => quiet(async () => {
+          const output = { system: [] };
+          await system({ sessionID: event.sessionID, model: event.model }, output);
+          for (const text of output.system) event.system?.push({ type: "text", text });
+        }));
+      }
+      const message = hook("chat.message");
+      if (message) {
+        await ctx.session.hook("prompt", (event) => quiet(() => message({ sessionID: event.sessionID }, { message: {}, parts: [{ type: "text", text: event.prompt?.text ?? "" }] })));
+      }
+      const onEvent = hook("event");
+      if (onEvent) {
+        const viaHook = () => ctx.session.hook("experimental.idle", (event) => quiet(() => onEvent({ event: { type: "session.idle", sessionID: event.sessionID } })));
+        if (ctx.event) {
+          const events = ctx.event;
+          void (async () => {
+            try {
+              for await (const event of events.subscribe()) {
+                if (event?.type !== "session.idle") continue;
+                await quiet(() => onEvent({ event: { type: "session.idle", sessionID: event.sessionID ?? event.properties?.sessionID } }));
+              }
+            } catch {
+            }
+            await viaHook().catch(() => {
+            });
+          })();
+        } else {
+          await viaHook();
+        }
+      }
+      const before = hook("tool.execute.before");
+      if (before) {
+        await ctx.tool.hook("execute.before", async (event) => {
+          try {
+            await before({ tool: event.tool, sessionID: event.sessionID, callID: event.id }, { args: event.input });
+          } catch (e) {
+            if (e instanceof PolicyBlockedError) throw e;
+          }
+        });
+      }
+      const after = hook("tool.execute.after");
+      if (after) {
+        await ctx.tool.hook("execute.after", (event) => quiet(async () => {
+          const result = event.result;
+          if (event.status !== "completed" || typeof result?.content !== "string") return;
+          const output = { output: result.content };
+          await after({ tool: event.tool, sessionID: event.sessionID, callID: event.id }, output);
+          result.content = output.output;
+        }));
+      }
+      const tools = Object.entries(hooks.tool ?? {});
+      if (tools.length > 0) {
+        await ctx.tool.transform((editor) => {
+          for (const [name, definition] of tools) {
+            editor.add({
+              name,
+              description: definition.description,
+              input: toJsonSchema(definition.args),
+              execute: async (input, context) => ({
+                content: toContent(await definition.execute(input, {
+                  sessionID: context?.sessionID,
+                  messageID: context?.messageID,
+                  agent: context?.agent,
+                  abort: context?.signal
+                }))
+              })
+            });
+          }
+        });
+      }
+    }
+  };
 }
 
 // src/index.ts
-init_contracts();
 import { fileURLToPath } from "node:url";
-import { dirname } from "node:path";
+import { dirname, join as pathJoin } from "node:path";
 
 // src/onboarding-text.ts
 function renderSetupMenu(status) {
@@ -15693,46 +17117,27 @@ function renderSetupResult(result) {
   if (!result.ok) {
     return `memory-setup FAILED (mode=${result.mode}): ${result.error ?? "unknown error"}`;
   }
-  const parts = [`mode=${result.mode}`];
-  if (result.daemonUrl) parts.push(`server=${result.daemonUrl}`);
-  if (result.verified === true) parts.push("health check OK");
-  else if (result.verified === false) parts.push(`WARNING: /health did NOT confirm \u2014 ${result.error ?? "unverified"}`);
-  if (result.warning) parts.push(`WARNING: ${result.warning}`);
-  if (result.mode === "forget") parts.push("saved URL cleared; tools will fall back to discovery");
-  if (result.mode === "skip") parts.push("no server touched; call memory_setup with no args anytime to configure");
-  return `memory-setup ok: ${parts.join("; ")}`;
+  const parts2 = [`mode=${result.mode}`];
+  if (result.daemonUrl) parts2.push(`server=${result.daemonUrl}`);
+  if (result.verified === true) parts2.push("health check OK");
+  else if (result.verified === false) parts2.push(`WARNING: /health did NOT confirm \u2014 ${result.error ?? "unverified"}`);
+  if (result.warning) parts2.push(`WARNING: ${result.warning}`);
+  if (result.mode === "forget") parts2.push("saved URL cleared; tools will fall back to discovery");
+  if (result.mode === "skip") parts2.push("no server touched; call memory_setup with no args anytime to configure");
+  return `memory-setup ok: ${parts2.join("; ")}`;
 }
 
 // src/serverGate.ts
 init_daemon();
-
-// src/serverAlert.ts
-function buildServerAlert(reason, url2) {
-  if (reason === "unreachable") {
-    return [
-      "\u{1F9E0} MEMORY SERVER UNREACHABLE \u2014 configured server `" + (url2 ?? "unknown") + "` did not respond.",
-      "Memory is temporarily unavailable. NOTIFY the user, then FIX it via tool `memory_setup`",
-      '(no args = wizard; `memory_setup("remote", url)` to re-point) or open the visual panel',
-      "(`memory_dashboard`) \u2014 Server Setup card offers re-test / replace URL / clear."
-    ].join("\n");
-  }
-  return [
-    "\u{1F9E0} MEMORY DISABLED \u2014 no memory server configured or running.",
-    "Memory is NOT saving or injecting recall. NOTIFY the user and offer ONE of:",
-    '1. `memory_setup("local")` \u2014 download the server JAR and run it locally;',
-    '2. `memory_setup("remote", "http://host:port")` \u2014 point to a server already running (local LAN or remote);',
-    "3. skip for now. The visual panel (`memory_dashboard`) has the same 3 options in the Server Setup card.",
-    "Local and remote modes end with an automatic health check before memory becomes active."
-  ].join("\n");
-}
-
-// src/serverGate.ts
+init_version();
 async function serverGate(opts) {
   try {
-    const resolve = opts?._resolveDaemon ?? resolveDaemon;
-    const result = await resolve();
+    const resolve2 = opts?._resolveDaemon ?? resolveDaemon;
+    const result = await resolve2();
     if (result.info) {
-      return { alert: null, source: result.source };
+      const version2 = result.info.version;
+      const alert = isBelowMinimum(version2) ? buildOutdatedServerAlert(version2, result.info.url) : null;
+      return { alert, source: result.source };
     }
     if (result.source === "configured-unreachable") {
       return {
@@ -15832,10 +17237,14 @@ When server-side ingestion is off but client-side ingestion is on, the capabilit
 `;
 
 // src/index.ts
-import { join as join8 } from "node:path";
+import { join as join10 } from "node:path";
 import { homedir as homedir5 } from "node:os";
-var PORT_DIR = join8(homedir5(), ".opencode-memory");
+var PORT_DIR = join10(homedir5(), ".opencode-memory");
+var PLUGIN_ID = "opencode-memory";
 var recallCache = /* @__PURE__ */ new Map();
+var recallElapsedMs = /* @__PURE__ */ new Map();
+var recallHistory = /* @__PURE__ */ new Map();
+var RECALL_HISTORY_MAX = 20;
 var turnCount = /* @__PURE__ */ new Map();
 var MAX_SESSION_CACHE = 500;
 function evictIfNeeded(collection, max) {
@@ -15856,19 +17265,38 @@ function evictIfNeeded(collection, max) {
     }
   }
 }
-var daemonCache = null;
-var daemonCacheAt = 0;
-var DAEMON_CACHE_TTL_MS = 3e4;
+var endpoints = createEndpointCache({ resolve: () => resolveDaemon() });
 var clientInstance = null;
-var clientBaseUrl = null;
+var clientKey = null;
 var graphClientInstance = null;
-var graphClientBaseUrl = null;
+var graphClientKey = null;
 var reviewSessions = /* @__PURE__ */ new Set();
 var lastReviewAt = 0;
 var curationInFlight = /* @__PURE__ */ new Set();
 var dashboard = null;
-var updateCheckPromise = null;
-var updateCheckedResult = null;
+function getDashboard(workdir) {
+  dashboard ??= new MemoryDashboard({
+    cwdProvider: () => workdir,
+    provisioner: async () => {
+      const result = await ensureServer({
+        lifecycle: createLifecycle({ scope: "setup", cacheDir: PORT_DIR, logFile: SETUP_LOG_FILE }),
+        stateDir: PORT_DIR
+      });
+      endpoints.invalidate();
+      return result;
+    }
+  });
+  return dashboard;
+}
+var updateRunPromise = null;
+var updateReport = null;
+function pluginModulePath() {
+  try {
+    return fileURLToPath(import.meta.url);
+  } catch {
+    return "";
+  }
+}
 function pluginInstallRoot() {
   try {
     return dirname(dirname(fileURLToPath(import.meta.url)));
@@ -15876,40 +17304,38 @@ function pluginInstallRoot() {
     return process.cwd();
   }
 }
+var warnedClearToken = /* @__PURE__ */ new Set();
+function tokenFor(url2) {
+  const endpoint = endpoints.peek();
+  const token = endpoint && endpoint.url === url2 ? endpoint.token : void 0;
+  if (token && tokenOverClearHttp(url2, token) && !warnedClearToken.has(url2)) {
+    warnedClearToken.add(url2);
+    createLifecycle({ scope: "transport", cacheDir: PORT_DIR, logFile: "transport.log" }).log("warning", `the bearer token for ${url2} travels in clear text over plain http`, "use an https URL for the memory server");
+  }
+  return token;
+}
 function getClient(url2) {
-  if (!clientInstance || clientBaseUrl !== url2) {
-    clientInstance = new MemoryClient(url2);
-    clientBaseUrl = url2;
+  const token = tokenFor(url2);
+  const key = `${url2}|${token ?? ""}`;
+  if (!clientInstance || clientKey !== key) {
+    clientInstance = new MemoryClient(url2, { token, onConnectionError: () => endpoints.invalidate() });
+    clientKey = key;
   }
   return clientInstance;
 }
 function getGraphClient(url2) {
-  if (!graphClientInstance || graphClientBaseUrl !== url2) {
-    graphClientInstance = new GraphClient({ baseUrl: url2 });
-    graphClientBaseUrl = url2;
+  const token = tokenFor(url2);
+  const key = `${url2}|${token ?? ""}`;
+  if (!graphClientInstance || graphClientKey !== key) {
+    graphClientInstance = new GraphClient({ baseUrl: url2, token, onConnectionError: () => endpoints.invalidate() });
+    graphClientKey = key;
   }
   return graphClientInstance;
 }
 async function withDaemon(fn, fallback, signal) {
   try {
-    const now = Date.now();
-    let daemon = null;
-    if (daemonCache && now - daemonCacheAt < DAEMON_CACHE_TTL_MS) {
-      daemon = daemonCache;
-    } else {
-      const result = await resolveDaemon();
-      if (result.info) {
-        daemonCache = { url: result.info.url, features: result.info.features ?? null };
-        daemonCacheAt = now;
-        daemon = daemonCache;
-      } else {
-        daemonCache = null;
-        daemonCacheAt = now;
-        daemon = null;
-      }
-    }
-    if (!daemon) return fallback;
-    return await fn(daemon.url, signal);
+    if (!await endpoints.get()) return fallback;
+    return await endpoints.call((endpoint) => fn(endpoint.url, signal));
   } catch (e) {
     if (typeof fallback === "string") return JSON.stringify({ ok: false, error: explainError(e) });
     return fallback;
@@ -15936,45 +17362,72 @@ var OpenCodeMemory = async (ctx, options) => {
   const opts = options ?? {};
   const workdir = ctx.worktree ?? ctx.directory ?? process.cwd();
   const resolveProjectPerCall = () => tryResolveProjectId(workdir);
+  const policiesFile = () => process.env.OPENCODE_MEMORY_POLICIES ?? pathJoin(PORT_DIR, "policies.json");
+  const policyNotes = /* @__PURE__ */ new Map();
   const unavailable = () => JSON.stringify({ ok: false, code: MEMORY_UNAVAILABLE_CODE, message: MEMORY_UNAVAILABLE_MESSAGE });
+  const setupNudge = createSetupNudge({
+    needsSetup: async () => {
+      const status = await getDashboard(workdir).onboardingStatus();
+      return !status.hasDaemon && !status.onboarded;
+    },
+    menu: async () => renderSetupMenu(await getDashboard(workdir).onboardingStatus())
+  });
   return {
+    "tool.execute.before": async (input, output) => {
+      const loaded = loadPolicies(policiesFile());
+      if (loaded.failClosed && !READ_ONLY_TOOLS.has(input.tool)) {
+        throw new PolicyBlockedError({ id: "policies-file", tools: [input.tool], mode: "block", message: "the policies file is invalid, so tools that change things are refused until it is fixed" });
+      }
+      if (loaded.error) {
+        evictIfNeeded(policyNotes, MAX_SESSION_CACHE);
+        policyNotes.set(input.callID, [`[policy file ignored] ${loaded.error}`]);
+      }
+      const decision = evaluatePolicies(input.tool, output?.args, loaded.policies);
+      if (decision.block) {
+        policyNotes.delete(input.callID);
+        throw new PolicyBlockedError(decision.block);
+      }
+      if (decision.warnings.length) {
+        evictIfNeeded(policyNotes, MAX_SESSION_CACHE);
+        policyNotes.set(input.callID, [...policyNotes.get(input.callID) ?? [], ...decision.warnings.map((p) => `[policy ${p.id}] ${p.message}`)]);
+      }
+      await setupNudge.before({ tool: input.tool, sessionID: input.sessionID, callID: input.callID });
+    },
+    "tool.execute.after": async (input, output) => {
+      await setupNudge.after({ tool: input.tool, sessionID: input.sessionID, callID: input.callID }, output);
+      const notes = policyNotes.get(input.callID);
+      if (notes) {
+        policyNotes.delete(input.callID);
+        output.output = `${output.output}
+
+${notes.join("\n")}`;
+      }
+    },
     "experimental.chat.system.transform": async (_input, output) => {
       try {
-        if (!updateCheckPromise) {
-          updateCheckPromise = (async () => {
-            const installedVersion = readInstalledVersion(pluginInstallRoot());
-            const cacheDir = PORT_DIR;
-            return await checkForUpdate({ installedVersion: installedVersion ?? "", cacheDir });
-          })();
-          updateCheckPromise.then((r) => {
-            updateCheckedResult = r;
+        if (!updateRunPromise) {
+          updateRunPromise = runAutoUpdate({
+            name: PACKAGE_NAME,
+            current: readInstalledVersion(pluginInstallRoot()) ?? "",
+            modulePath: pluginModulePath(),
+            cacheDir: PORT_DIR
+          });
+          updateRunPromise.then((r) => {
+            updateReport = r;
           }).catch(() => {
           });
         }
-        if (updateCheckedResult && "latestVersion" in updateCheckedResult) {
-          output.system.push(buildUpdateHint(updateCheckedResult.latestVersion, updateCheckedResult.installedVersion));
-        }
+        if (updateReport?.notice) output.system.push(updateReport.notice);
         if (projectIdStrength(workdir) === "none") {
           output.system.push(MEMORY_FRAGILE_HINT);
         }
-        const daemon = await (async () => {
-          const now = Date.now();
-          if (daemonCache && now - daemonCacheAt < DAEMON_CACHE_TTL_MS) return daemonCache;
-          const result = await resolveDaemon();
-          if (result.info) {
-            daemonCache = { url: result.info.url, features: result.info.features ?? null };
-            daemonCacheAt = now;
-            return daemonCache;
-          }
-          daemonCache = null;
-          daemonCacheAt = now;
-          return null;
-        })();
+        const daemon = await endpoints.get();
         if (!daemon) {
           const gate = await serverGate();
           if (gate.alert) output.system.push(gate.alert);
           return;
         }
+        if (isBelowMinimum(daemon.version)) output.system.push(buildOutdatedServerAlert(daemon.version, daemon.url));
         const sessionId = _input.sessionID ?? "default";
         const cached2 = recallCache.get(sessionId);
         const injection = buildSystemPromptInjection({
@@ -15990,19 +17443,7 @@ var OpenCodeMemory = async (ctx, options) => {
     },
     "chat.message": async (input, _output) => {
       try {
-        const daemon = await (async () => {
-          const now = Date.now();
-          if (daemonCache && now - daemonCacheAt < DAEMON_CACHE_TTL_MS) return daemonCache;
-          const result = await resolveDaemon();
-          if (result.info) {
-            daemonCache = { url: result.info.url, features: result.info.features ?? null };
-            daemonCacheAt = now;
-            return daemonCache;
-          }
-          daemonCache = null;
-          daemonCacheAt = now;
-          return null;
-        })();
+        const daemon = await endpoints.get();
         if (!daemon) return;
         const sessionId = input.sessionID;
         const currentTurn = (turnCount.get(sessionId) ?? 0) + 1;
@@ -16017,6 +17458,7 @@ var OpenCodeMemory = async (ctx, options) => {
               graphClient = getGraphClient(daemon.url);
             } catch {
             }
+            const recallStartedAt = Date.now();
             const result = await composeRecall(client, workdir, text, {
               recall: opts.recall,
               maxItems: opts.maxItems,
@@ -16026,6 +17468,11 @@ var OpenCodeMemory = async (ctx, options) => {
               graphRoot: workdir
             });
             recallCache.set(sessionId, result);
+            const elapsed = Date.now() - recallStartedAt;
+            recallElapsedMs.set(sessionId, elapsed);
+            recallHistory.set(sessionId, [...recallHistory.get(sessionId) ?? [], elapsed].slice(-RECALL_HISTORY_MAX));
+            evictIfNeeded(recallElapsedMs, MAX_SESSION_CACHE);
+            evictIfNeeded(recallHistory, MAX_SESSION_CACHE);
             evictIfNeeded(recallCache, MAX_SESSION_CACHE);
           }
         }
@@ -16038,6 +17485,8 @@ var OpenCodeMemory = async (ctx, options) => {
         const sessionId = ev.sessionID;
         if (sessionId) {
           recallCache.delete(sessionId);
+          recallElapsedMs.delete(sessionId);
+          recallHistory.delete(sessionId);
           turnCount.delete(sessionId);
           reviewSessions.delete(sessionId);
         }
@@ -16057,19 +17506,7 @@ var OpenCodeMemory = async (ctx, options) => {
           cooldownMs: 6e5
         });
         if (decision.review) {
-          const daemon = await (async () => {
-            const now = Date.now();
-            if (daemonCache && now - daemonCacheAt < DAEMON_CACHE_TTL_MS) return daemonCache;
-            const result = await resolveDaemon();
-            if (result.info) {
-              daemonCache = { url: result.info.url, features: result.info.features ?? null };
-              daemonCacheAt = now;
-              return daemonCache;
-            }
-            daemonCache = null;
-            daemonCacheAt = now;
-            return null;
-          })();
+          const daemon = await endpoints.get();
           if (!daemon) return;
           curationInFlight.add(sessionId);
           const sdkSession = ctx?.client?.session;
@@ -16100,6 +17537,8 @@ var OpenCodeMemory = async (ctx, options) => {
             buildCurationPrompt
           }).then((res) => {
             const commit = commitReview({ status: res.status, now: Date.now() });
+            const notice = buildCurationNotice(res);
+            if (notice) void notifyWindows(notice);
             if (commit.resetTurns) turnCount.set(sessionId, 0);
             if (commit.lastReviewAt !== null) lastReviewAt = commit.lastReviewAt;
             curationInFlight.delete(sessionId);
@@ -16114,12 +17553,18 @@ var OpenCodeMemory = async (ctx, options) => {
         description: "Check memory daemon status, features, and resolved project_id",
         args: {},
         execute: async () => {
-          const pid = resolveProjectPerCall();
-          const strength = projectIdStrength(workdir);
+          let pid;
+          let strength;
+          try {
+            pid = resolveProjectPerCall();
+            strength = projectIdStrength(workdir);
+          } catch (e) {
+            return JSON.stringify({ ok: false, error: e instanceof Error ? e.message : String(e) });
+          }
           const fallbackDaemonNull = JSON.stringify({ ok: true, daemon: null, projectId: pid, project_id: pid, strength });
           return withDaemon(async (url2, _signal) => {
             void _signal;
-            const features = daemonCache?.features ?? null;
+            const features = endpoints.peek()?.features ?? null;
             return JSON.stringify({ ok: true, daemon: { url: url2, features }, projectId: pid, project_id: pid, strength });
           }, fallbackDaemonNull);
         }
@@ -16135,14 +17580,16 @@ var OpenCodeMemory = async (ctx, options) => {
       }),
       memory_search: tool({
         description: "Semantic search across project memory",
-        args: { query: external_exports.string(), topK: external_exports.number().optional() },
+        args: { query: external_exports.string(), topK: external_exports.number().optional(), type: external_exports.string().optional().describe("Only documents of this metadata type, e.g. skill") },
         execute: async (args) => {
+          if (memoryOptedOut(workdir)) return unavailable();
           return withDaemon(async (url2) => {
             const client = getClient(url2);
             const pid = resolveProjectPerCall();
+            if (!pid) return unavailable();
             const resp = await client.search(args.query, {
               topK: args.topK ?? 5,
-              metadata: pid ? { project_id: pid } : void 0
+              metadata: { project_id: pid, ...args.type ? { type: args.type } : {} }
             });
             return JSON.stringify(resp);
           }, JSON.stringify({ results: [], count: 0 }));
@@ -16170,13 +17617,27 @@ var OpenCodeMemory = async (ctx, options) => {
           if (!pid) return unavailable();
           const { project_id: _ignored, ...safeMeta } = args.metadata ?? {};
           void _ignored;
+          const masked = redactSecrets(args.content);
+          let redacted = masked.count;
+          const maskedMeta = {};
+          for (const [k, v] of Object.entries(safeMeta)) {
+            const m = redactSecrets(v);
+            maskedMeta[k] = m.text;
+            redacted += m.count;
+          }
           return withDaemon(async (url2) => {
             const client = getClient(url2);
-            const doc = await client.save(args.content, {
-              ...safeMeta,
+            const duplicates = await findNearDuplicates(client, pid, masked.text);
+            const doc = await client.save(masked.text, {
+              ...maskedMeta,
               project_id: pid
             });
-            return JSON.stringify({ ok: true, id: doc.id });
+            return JSON.stringify({
+              ok: true,
+              id: doc.id,
+              ...redacted ? { redacted } : {},
+              ...duplicates.length ? { possible_duplicates: duplicates } : {}
+            });
           }, JSON.stringify({ ok: false, error: "Daemon not available" }));
         }
       }),
@@ -16200,19 +17661,39 @@ var OpenCodeMemory = async (ctx, options) => {
               source: "curation",
               project_id: pid
             });
+            const maskedContent = redactSecrets(doc.content);
+            const maskedDescription = redactSecrets(doc.metadata.description);
+            const maskedName = redactSecrets(doc.metadata.name);
             const flatMeta = {
               type: doc.metadata.type,
               status: doc.metadata.status,
-              name: doc.metadata.name,
-              description: doc.metadata.description,
+              name: maskedName.text,
+              description: maskedDescription.text,
               confidence: doc.metadata.confidence,
               source: doc.metadata.source
             };
             if (doc.metadata.project_id) flatMeta.project_id = doc.metadata.project_id;
-            if (doc.metadata.tags) flatMeta.tags = JSON.stringify(doc.metadata.tags);
-            if (doc.metadata.evidence) flatMeta.evidence = JSON.stringify(doc.metadata.evidence);
-            const saved = await client.save(doc.content, flatMeta);
-            return JSON.stringify({ ok: true, id: saved.id, warnings: validation.warnings });
+            let redactedExtra = maskedName.count;
+            if (doc.metadata.tags) {
+              const m = redactSecrets(JSON.stringify(doc.metadata.tags));
+              flatMeta.tags = m.text;
+              redactedExtra += m.count;
+            }
+            if (doc.metadata.evidence) {
+              const m = redactSecrets(JSON.stringify(doc.metadata.evidence));
+              flatMeta.evidence = m.text;
+              redactedExtra += m.count;
+            }
+            const duplicates = await findNearDuplicates(client, pid, maskedContent.text);
+            const saved = await client.save(maskedContent.text, flatMeta);
+            const redacted = maskedContent.count + maskedDescription.count + redactedExtra;
+            return JSON.stringify({
+              ok: true,
+              id: saved.id,
+              warnings: validation.warnings,
+              ...redacted ? { redacted } : {},
+              ...duplicates.length ? { possible_duplicates: duplicates } : {}
+            });
           }, JSON.stringify({ ok: false, error: "Daemon not available" }));
         }
       }),
@@ -16220,6 +17701,7 @@ var OpenCodeMemory = async (ctx, options) => {
         description: "List skills in the project (active and candidates).",
         args: {},
         execute: async () => {
+          if (memoryOptedOut(workdir)) return unavailable();
           return withDaemon(async (url2) => {
             const client = getClient(url2);
             const resp = await client.list({
@@ -16238,6 +17720,144 @@ var OpenCodeMemory = async (ctx, options) => {
               count: skills.length
             });
           }, JSON.stringify({ skills: [], count: 0 }));
+        }
+      }),
+      memory_list: tool({
+        description: "List the memories of this project, optionally only one type (knowledge, skill, ...).",
+        args: {
+          type: external_exports.string().optional().describe("Only documents of this metadata type"),
+          limit: external_exports.number().optional().describe("Max items (default 50)")
+        },
+        execute: async (args) => {
+          if (memoryOptedOut(workdir)) return unavailable();
+          const pid = resolveProjectPerCall();
+          if (!pid) return unavailable();
+          return withDaemon(async (url2) => {
+            const resp = await getClient(url2).list({
+              limit: args.limit ?? 50,
+              metadata: { project_id: pid, ...args.type ? { type: args.type } : {} }
+            });
+            const items = resp.data.filter((d) => !args.type || d.metadata?.type === args.type).map((d) => ({
+              id: d.id,
+              type: d.metadata?.type ?? "unknown",
+              name: d.metadata?.name,
+              status: d.metadata?.status,
+              createdAt: d.createdAt,
+              preview: d.content.slice(0, 80)
+            }));
+            return JSON.stringify({ ok: true, items, count: items.length });
+          }, JSON.stringify({ ok: false, error: "Daemon not available" }));
+        }
+      }),
+      memory_policy_check: tool({
+        description: "Dry-run the policies file against a tool name and arguments: reports block, warn or allow without running anything.",
+        args: { tool: external_exports.string(), args: external_exports.record(external_exports.string(), external_exports.unknown()).optional() },
+        execute: async (args) => {
+          const loaded = loadPolicies(policiesFile());
+          if (loaded.error) return JSON.stringify({ ok: false, error: loaded.error });
+          const d = evaluatePolicies(args.tool, args.args, loaded.policies);
+          return JSON.stringify({
+            ok: true,
+            decision: d.block ? "block" : d.warnings.length ? "warn" : "allow",
+            ...d.block ? { policy: d.block.id, message: d.block.message } : {},
+            warnings: d.warnings.map((p) => p.id)
+          });
+        }
+      }),
+      memory_recall_now: tool({
+        description: "Run the recall for any query right now and return what it would inject, with timing. Does not change the recall injected into the session.",
+        args: { query: external_exports.string() },
+        execute: async (args) => {
+          if (memoryOptedOut(workdir)) return unavailable();
+          return withDaemon(async (url2) => {
+            let graphClient;
+            try {
+              graphClient = getGraphClient(url2);
+            } catch {
+            }
+            const startedAt = Date.now();
+            const result = await composeRecall(getClient(url2), workdir, args.query, {
+              recall: opts.recall,
+              maxItems: opts.maxItems,
+              minScore: opts.minScore,
+              overallDeadlineMs: opts.overallDeadlineMs,
+              graphClient,
+              graphRoot: workdir
+            });
+            const elapsedMs = Date.now() - startedAt;
+            const text = buildRecallContext({ recallResult: result });
+            return JSON.stringify(text ? { ok: true, injected: true, source: result.source, count: result.count, elapsedMs, text } : { ok: true, injected: false, elapsedMs });
+          }, JSON.stringify({ ok: false, error: "Daemon not available" }));
+        }
+      }),
+      memory_feedback: tool({
+        description: "Record a verdict on a memory of this project (helpful, wrong, outdated, superseded, ...). The document is kept; a wrong or superseded one leaves recall.",
+        args: {
+          id: external_exports.string(),
+          verdict: external_exports.enum(["helpful", "irrelevant", "outdated", "partially_wrong", "wrong", "superseded", "duplicate"]),
+          reason: external_exports.string().optional(),
+          replacementDocId: external_exports.string().optional().describe("Required when the verdict is superseded")
+        },
+        execute: async (args) => {
+          const pid = resolveProjectPerCall();
+          if (!pid) return unavailable();
+          return withDaemon(
+            async (url2) => JSON.stringify(await sendFeedback(getClient(url2), pid, args.id, args.verdict, { reason: args.reason === void 0 ? void 0 : redactSecrets(args.reason).text, replacementDocId: args.replacementDocId })),
+            JSON.stringify({ ok: false, error: "Daemon not available" })
+          );
+        }
+      }),
+      memory_promote_skill: tool({
+        description: "Promote a candidate skill of this project to active, or invalidate a skill (it leaves recall; the document is kept).",
+        args: { id: external_exports.string(), action: external_exports.enum(["promote", "invalidate"]) },
+        execute: async (args) => {
+          const pid = resolveProjectPerCall();
+          if (!pid) return unavailable();
+          return withDaemon(
+            async (url2) => JSON.stringify(await promoteSkill(getClient(url2), pid, args.id, args.action)),
+            JSON.stringify({ ok: false, error: "Daemon not available" })
+          );
+        }
+      }),
+      memory_forget: tool({
+        description: "Delete one memory of this project permanently. Irreversible; prefer memory_feedback with verdict wrong unless the content must not be kept.",
+        args: { id: external_exports.string() },
+        execute: async (args) => {
+          const pid = resolveProjectPerCall();
+          if (!pid) return unavailable();
+          return withDaemon(
+            async (url2) => JSON.stringify(await forgetDocument(getClient(url2), pid, args.id)),
+            JSON.stringify({ ok: false, error: "Daemon not available" })
+          );
+        }
+      }),
+      memory_migrate_global: tool({
+        description: "Copy memories saved without a project (global scope) into this project. Without confirm it only previews with counts. Originals are marked, never deleted; each copy records migrated_from. undo=true reverses it.",
+        args: {
+          confirm: external_exports.boolean().optional().describe("true copies; omitted previews"),
+          undo: external_exports.boolean().optional().describe("true removes the copies and the marks made by an earlier migration")
+        },
+        execute: async (args) => {
+          const pid = resolveProjectPerCall();
+          if (!pid) return unavailable();
+          return withDaemon(
+            async (url2) => JSON.stringify(await migrateGlobalToProject(getClient(url2), pid, args.undo === true ? "undo" : args.confirm === true ? "confirm" : "preview", (t) => redactSecrets(t).text)),
+            JSON.stringify({ ok: false, error: "Daemon not available" })
+          );
+        }
+      }),
+      memory_recall_last: tool({
+        description: "Show the recall text injected into this session on the last turn, to explain what the model was given.",
+        args: {},
+        execute: async (_args, toolCtx) => {
+          const recalled = recallCache.get(toolCtx.sessionID);
+          const text = buildRecallContext({ recallResult: recalled ?? null });
+          const elapsedMs = recallElapsedMs.get(toolCtx.sessionID);
+          const history = recallHistory.get(toolCtx.sessionID) ?? [];
+          const averageMs = history.length ? Math.round(history.reduce((a, b) => a + b, 0) / history.length) : void 0;
+          if (text) return JSON.stringify({ ok: true, injected: true, source: recalled?.source, count: recalled?.count, elapsedMs, history, averageMs, text });
+          const reason = opts.recall === false ? "recall is off (option recall=false)" : recalled ? "the last recall found nothing above the score floor" : "no recall has run in this session yet (it starts on the second message)";
+          return JSON.stringify({ ok: true, injected: false, reason, elapsedMs, history, averageMs });
         }
       }),
       // ─── Graph Tools (Phase 3) ────────────────────────────────────────────
@@ -16294,22 +17914,27 @@ var OpenCodeMemory = async (ctx, options) => {
         },
         execute: async (args) => {
           return withDaemon(async (url2) => {
-            const gc = getGraphClient(url2);
-            const root = args.root ?? workdir;
-            const result = await gc.symbols(root, {
-              query: args.query,
-              limit: args.limit,
-              expectedProjectId: resolveProjectPerCall() ?? void 0
-            });
-            return JSON.stringify({
-              ok: true,
-              project_id: result.project_id,
-              root: result.root,
-              state: result.state,
-              symbols: result.symbols.map(fmtNode),
-              truncated: result.truncated,
-              hint: result.hint
-            });
+            return readGuard(
+              getGraphClient(url2),
+              args.root ?? workdir,
+              workdir,
+              async (gc, root) => {
+                const result = await gc.symbols(root, {
+                  query: args.query,
+                  limit: args.limit,
+                  expectedProjectId: resolveProjectPerCall() ?? void 0
+                });
+                return JSON.stringify({
+                  ok: true,
+                  project_id: result.project_id,
+                  root: result.root,
+                  state: result.state,
+                  symbols: result.symbols.map(fmtNode),
+                  truncated: result.truncated,
+                  hint: result.hint
+                });
+              }
+            );
           }, JSON.stringify({ ok: false, error: "Daemon not available" }));
         }
       }),
@@ -16547,12 +18172,7 @@ var OpenCodeMemory = async (ctx, options) => {
         args: {},
         execute: async () => {
           try {
-            if (!dashboard) {
-              dashboard = new MemoryDashboard({
-                cwdProvider: () => workdir,
-                provisioner: () => ensureServer()
-              });
-            }
+            dashboard = getDashboard(workdir);
             const url2 = await dashboard.startServer();
             return JSON.stringify({ title: "memory-dashboard", output: `Dashboard: ${url2}` });
           } catch {
@@ -16574,6 +18194,8 @@ var OpenCodeMemory = async (ctx, options) => {
             const report = await runDoctor({
               resolveDaemon: resolveOnce,
               health: (url2) => health(url2, 1500),
+              healthDetail: (url2) => healthDetail(url2, 1500),
+              readUpdateState: () => readUpdateState(PORT_DIR),
               readConfig: () => readConfig(CONFIG_DIR),
               envKey: ENV_KEY,
               envValue: process.env[ENV_KEY],
@@ -16618,12 +18240,7 @@ var OpenCodeMemory = async (ctx, options) => {
         },
         execute: async (args) => {
           try {
-            if (!dashboard) {
-              dashboard = new MemoryDashboard({
-                cwdProvider: () => workdir,
-                provisioner: () => ensureServer()
-              });
-            }
+            dashboard = getDashboard(workdir);
             if (!args.mode) {
               const status = await dashboard.onboardingStatus();
               return JSON.stringify({
@@ -16671,7 +18288,10 @@ var OpenCodeMemory = async (ctx, options) => {
     }
   };
 };
-var index_default = OpenCodeMemory;
+var index_default = {
+  ...createV2Plugin(PLUGIN_ID, OpenCodeMemory),
+  server: OpenCodeMemory
+};
 export {
   OpenCodeMemory,
   index_default as default
