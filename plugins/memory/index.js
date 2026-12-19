@@ -533,14 +533,18 @@ async function runDoctor(deps) {
   const checks = { config: config2, daemon, server, update, java, jar, dashboard: dashboard2, graph };
   return aggregate(checks);
 }
-function summarizeServerHealth(h) {
+function inspectServerHealth(h) {
   const rerank = h.rerank?.status ?? "n/a";
   const detail = `v${h.version ?? "?"}, status=${h.status ?? "?"}, rerank=${rerank}`;
+  const verdict = (status, problems2) => ({
+    check: problems2.length ? { status, detail, error: problems2.join("; ") } : { status, detail },
+    problems: problems2
+  });
   if (!h.version) {
-    return { status: "warn", detail, error: `server does not report a version; minimum supported is v${MIN_SERVER_VERSION}` };
+    return verdict("warn", [`server does not report a version; minimum supported is v${MIN_SERVER_VERSION}`]);
   }
   if (isBelowMinimum(h.version)) {
-    return { status: "fail", detail, error: `server v${h.version} is below the minimum v${MIN_SERVER_VERSION} \u2014 upgrade it (memory_setup local)` };
+    return verdict("fail", [`server v${h.version} is below the minimum v${MIN_SERVER_VERSION} \u2014 upgrade it (memory_setup local)`]);
   }
   const problems = [];
   if (h.rerank && h.rerank.status && h.rerank.status !== "ok") {
@@ -549,8 +553,10 @@ function summarizeServerHealth(h) {
   for (const [name, state] of Object.entries(h.checks ?? {})) {
     if (state !== "ok") problems.push(`${name}=${state}`);
   }
-  if (problems.length) return { status: "warn", detail, error: problems.join("; ") };
-  return { status: "ok", detail };
+  return verdict(problems.length ? "warn" : "ok", problems);
+}
+function summarizeServerHealth(h) {
+  return inspectServerHealth(h).check;
 }
 function summarizeUpdateState(u) {
   if (!u) return { status: "ok", detail: "no update recorded" };
@@ -17565,7 +17571,10 @@ ${notes.join("\n")}`;
           return withDaemon(async (url2, _signal) => {
             void _signal;
             const features = endpoints.peek()?.features ?? null;
-            return JSON.stringify({ ok: true, daemon: { url: url2, features }, projectId: pid, project_id: pid, strength });
+            const probe = await healthDetail(url2, 1500);
+            const inspected = probe.alive ? inspectServerHealth(probe) : null;
+            const serverHealth = inspected ? { health: { status: inspected.check.status, detail: inspected.check.detail ?? "", problems: inspected.problems } } : {};
+            return JSON.stringify({ ok: true, daemon: { url: url2, features }, projectId: pid, project_id: pid, strength, ...serverHealth });
           }, fallbackDaemonNull);
         }
       }),
